@@ -66,15 +66,18 @@ def checklist(r: Result) -> list[tuple[str, str, str]]:
     """(status, requirement, detail) rows for what this tier needs before it can merge."""
     rows = []
     needed, have = r.approvals_needed, len(r.approvers)
+    uncounted = "".join(f". @{a}'s approval doesn't count: {why}" for a, why in r.uncounted.items())
     if r.ai_requirement:
         clean = r.ai_reviewed and not r.ai_open_threads
         detail = _ai_detail(r)
         if r.approvers and not clean:
             detail = f"not needed: approved by {_names(r.approvers)}"
+        elif not clean and not needed:   # otherwise the approvals row says it
+            detail += uncounted
         rows.append(("✅" if clean or r.approvers else "⏳", "AI review of the latest commit (or 1 approval)", detail))
     if needed:
         detail = f"{have} of {needed}" + (f": {_names(r.approvers)}" if r.approvers else "")
-        detail += "".join(f". @{a}'s doesn't count: {why}" for a, why in r.uncounted.items())
+        detail += uncounted
         rows.append(("✅" if have >= needed else "⏳",
                      "Human approval" if needed == 1 else f"{needed} human approvals", detail))
     elif not r.ai_requirement:

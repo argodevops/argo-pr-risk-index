@@ -506,7 +506,7 @@ def approved(**kwargs):
 def test_an_approval_from_someone_who_pushed_does_not_count(env, kwargs):
     gh = approved(**kwargs)
     assert run(env, gh, None) == 1
-    assert "@bob's doesn't count: they pushed to this PR" in gh.comments[0]
+    assert "@bob's approval doesn't count: they pushed to this PR" in gh.comments[0]
     assert gh.activity_calls == [("o/r", "topic")]
 
 
@@ -527,6 +527,7 @@ def test_an_approval_from_a_pusher_does_not_stand_in_for_the_ai_review(env):
     merge = FakeGitHub()
     assert run(env, gh, merge) == 1
     assert merge.auto_merge_calls == []
+    assert gh.comments[0].count("@bob's approval doesn't count: they pushed to this PR") == 1
 
 
 def test_a_change_request_from_someone_who_pushed_still_blocks(env):
