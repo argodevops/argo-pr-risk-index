@@ -82,7 +82,7 @@ push ──► Copilot reviews the latest commit ──► open comments? ──
 1. **Workflows:**
    - Copy [`examples/workflow.yml`](examples/workflow.yml) to `.github/workflows/pr-risk.yml`.
      It runs on `pull_request_target`, so a PR can't edit the workflow that judges it. Never
-     add a checkout step to it. Keep `branches:` set to your default branch, because the config
+     add a checkout step to it. Set `branches:` to your default branch, because the config
      is read from the branch a PR targets. `edited` scores a PR again when its target changes.
    - Copy [`examples/rescore-workflow.yml`](examples/rescore-workflow.yml) to
      `.github/workflows/pr-risk-rescore.yml`. It re-runs the check when someone reviews. Its
