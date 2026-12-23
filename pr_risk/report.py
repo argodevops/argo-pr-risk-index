@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 
-from .scoring import Result, Signal
+from .scoring import Result, Signal, code
 
 MARKER = "<!-- pr-risk-index -->"
 DOCS = "https://github.com/argodevops/argo-pr-risk-index#how-it-works"
@@ -57,6 +57,8 @@ def _ai_detail(r: Result) -> str:
         return f"reviewed the latest commit, {_plural(r.ai_open_threads, 'open comment')} to resolve"
     if r.ai_reviewed:
         return "reviewed the latest commit, no open comments"
+    if r.ai_outdated:
+        return "reviewed before the target branch changed: request its review again, then re-run this check"
     if r.ai_reviewer:
         return "reviewed an earlier commit; waiting for it to review the latest"
     return "waiting for it"
@@ -151,10 +153,10 @@ def render(r: Result, cfg: dict, config_source: str) -> str:
     if r.forced_review:
         lines.append(f"Raised to {tier} by the `{cfg['overrides'].get('force_review_label')}` label.")
     elif r.unlisted_files:
-        lines.append(f"Raised to {tier} because GitHub didn't list {_plural(r.unlisted_files, 'changed file')}, "
+        lines.append(f"Raised to {tier} because it changes too many files for GitHub to list them all, "
                      "so the score is incomplete. Split this PR to score all of it.")
     elif r.raised_by:
-        shown = ", ".join(f"`{n}`" for n in r.raised_by[:3]) + (f" +{len(r.raised_by) - 3} more"
+        shown = ", ".join(code(n) for n in r.raised_by[:3]) + (f" +{len(r.raised_by) - 3} more"
                                                                 if len(r.raised_by) > 3 else "")
         lines.append(f"At least {tier} because it changes {shown}.")
     lines += [verdict(r), "", "| | Needed to merge | |", "| :---: | --- | --- |"]

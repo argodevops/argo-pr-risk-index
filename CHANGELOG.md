@@ -1,20 +1,45 @@
 # Changelog
 
-Versions follow [semantic versioning](https://semver.org). Repos pin `@v1` and get every 1.x
+Versions follow [semantic versioning](https://semver.org). Repos pin `@v2` and get every 2.x
 release. See [Releasing](README.md#releasing) for what counts as major, minor and patch.
 
-## 1.4.0
+## 2.0.0
 
-- **A result only counts for what was scored:** a run fails, in advisory mode too, if the PR's
-  latest commit or target branch is no longer the one it was started for. Use the newest run of
-  the check. If the target branch changed and there is no newer run, push a commit or change a
-  label, or add `edited` to the scoring workflow's `types` as in the example.
-- **Approvals from people who pushed to the PR don't count**, including with **Update branch**,
-  because they would be approving their own change. The comment says so. The token needs
-  `contents: read`, which reading the config already needs. If the pushes can't be read,
-  approvals don't count.
-- **Every changed file is considered:** a PR with more files than GitHub lists gets the top tier.
-- **Fix:** path patterns match file names that contain a line break.
+**To upgrade:** limit the scoring workflow to the default branch with `branches:`, add `edited` to
+its `types`, add `pull-requests: read` to the re-score workflow's permissions, and change `@v1` to
+`@v2` in both workflows. The [examples](examples) show all of this.
+Pull requests to other branches now fail the check. Expect some approvals that used to count not
+to, as below.
+
+- **A result only counts for what was scored.** The config, files and commits are read from two
+  fixed commits: the one the run was started for, and the tip of the default branch. A run fails,
+  in advisory mode too, if the PR's latest commit or target branch has changed since it was
+  started. Use the newest run of the check. If the target branch changed and there is no newer
+  run, push a commit or change a label.
+- **Only PRs to the default branch can pass.** The result is stored on the commit, which can be in
+  PRs to several branches. Set `branches:` in the scoring workflow, as the example does, so that
+  it doesn't run on the others.
+- **Approvals from people who pushed to the PR, or wrote a commit in it, don't count**, because
+  they would be approving their own change. This includes pushing with **Update branch**. The
+  comment says why. The token needs `contents: read`, which reading the config already needs. If
+  the pushes can't be read, approvals don't count: re-run the check, unless the PR's fork has
+  been deleted.
+- **Approvals and Copilot reviews from before the target branch changed don't count**, so ask for
+  them again. In a stack, this happens when the PR below is merged and its branch deleted. Change
+  requests still count.
+- **A run fails if the PR's history meets the default branch's in more than one place**, as
+  GitHub's list of changes can then be incomplete. Merge the default branch into the PR.
+- **A merged PR isn't scored again**, so its comment and label stay as they were.
+- **Very large PRs:** a PR that changes 300 files or more gets the top tier, as GitHub doesn't
+  list them all.
+- **Auto-merge** is only switched on for the commit that was scored.
+- **Fix:** a review that arrives just before a push no longer cancels the new commit's run.
+- **Fix:** reads that fail on GitHub's side or the network are tried again. If a reviewer's permission still
+  can't be read, the run fails.
+- **Fix:** a review re-runs the check for its own PR, even if another PR has the same commit.
+- **Fix:** only a bot can be the AI reviewer.
+- **Fix:** path patterns match file names that contain a line break, and such a name can't change
+  the layout of the comment.
 
 ## 1.3.1
 

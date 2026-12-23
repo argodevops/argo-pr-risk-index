@@ -15,11 +15,12 @@ on:
 permissions:
   actions: write
   contents: read
+  pull-requests: read
 
 jobs:
   rescore:
     runs-on: ubuntu-latest
     steps:
-      - uses: argodevops/argo-pr-risk-index@v1
+      - uses: argodevops/argo-pr-risk-index@v2
         with:
           rescore: true

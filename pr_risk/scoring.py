@@ -56,8 +56,13 @@ def first_match(mapping: dict | None, name: str):
     return None
 
 
+def code(name: str) -> str:
+    """A file name as inline code. Anyone can name a file, so it must not be able to end the code or the line."""
+    return "`" + re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029`|]", "?", name) + "`"
+
+
 def _list_files(names: list[str]) -> str:
-    return ", ".join(f"`{n}`" for n in names[:3]) + (f" +{len(names) - 3} more" if len(names) > 3 else "")
+    return ", ".join(code(n) for n in names[:3]) + (f" +{len(names) - 3} more" if len(names) > 3 else "")
 
 
 # ---------------------------------------------------------------- results
@@ -100,9 +105,10 @@ class Result:
     mode: str
     forced_review: bool
     raised_by: list[str] = field(default_factory=list)   # files whose min_tier raised the tier
-    unlisted_files: int = 0              # changed files GitHub did not list, so they could not be scored
+    unlisted_files: bool = False         # GitHub may not have listed every changed file
     uncounted: dict[str, str] = field(default_factory=dict)   # approver -> why the approval does not count
     ai_threads_unknown: bool = False
+    ai_outdated: bool = False         # the AI reviewed the latest commit, but before the target branch changed
     ai_held_back: bool = False        # the AI reviewed the latest commit but didn't approve (require_approval)
     github_approvals_required: int = 0   # approvals the branch's rulesets require, Copilot's counting
     github_approvals: int = 0            # approvals GitHub would count now
@@ -334,14 +340,15 @@ def _ai_names(cfg: dict) -> set[str]:
 
 def _ai_reviews(cfg: dict, reviews: list[dict]) -> list[dict]:
     names = _ai_names(cfg)
-    return sorted((r for r in reviews if normalise_login((r.get("user") or {}).get("login")) in names),
+    return sorted((r for r in reviews if normalise_login((r.get("user") or {}).get("login")) in names
+                   and (r.get("user") or {}).get("type") == "Bot"),
                   key=lambda r: r.get("submitted_at") or "")
 
 
 def ai_reviews_of_head(cfg: dict, pr: dict, reviews: list[dict]) -> list[dict]:
     """The AI reviewer's reviews of the PR's latest commit, oldest first."""
     head = (pr.get("head") or {}).get("sha")
-    return [r for r in _ai_reviews(cfg, reviews) if r.get("commit_id") == head]
+    return [r for r in _ai_reviews(cfg, reviews) if r.get("commit_id") == head and not r.get("before_retarget")]
 
 
 def ai_approved(cfg: dict, reviews: list[dict]) -> bool:
@@ -372,6 +379,13 @@ def ai_review_state(cfg: dict, pr: dict, reviews: list[dict],
                        if normalise_login(t.get("author")) in _ai_names(cfg)
                        and not t.get("is_resolved") and not t.get("is_outdated"))
     return reviewed and not held_back, reviewer, open_threads, held_back
+
+
+def mark_reviews_before(reviews: list[dict], retargeted_at: str) -> list[dict]:
+    """Mark the reviews from before the PR's target branch last changed: they looked at a different
+    change, so they can't approve this one. Requests for changes still stand."""
+    return [{**r, "before_retarget": True} if (r.get("submitted_at") or "") <= retargeted_at else r
+            for r in reviews]
 
 
 def human_reviewers(cfg: dict, pr: dict, reviews: list[dict]) -> list[str]:
@@ -473,7 +487,7 @@ def score_signals(cfg: dict, files: list[dict], ai_reviewed: bool, ai_open: int,
 def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], threads: list[dict] | None,
              protected_paths: list[str] | None = None, permissions: dict[str, str] | None = None,
              recent: Recent | None = None, github_approvals_required: int = 0,
-             unlisted_files: int = 0, uncounted: dict[str, str] | None = None) -> Result:
+             unlisted_files: bool = False, uncounted: dict[str, str] | None = None) -> Result:
     """Score and judge a PR.
 
     threads: the PR's review threads, or None when they couldn't be read.
@@ -481,11 +495,13 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
     recent: the author's recently auto-merged PRs, counted towards size.
     github_approvals_required: approvals the base branch's rulesets require. GitHub enforces
     these itself; they're reported, and don't change whether this check passes.
-    unlisted_files: changed files GitHub didn't list. Nobody knows what they are, so the PR gets
-    the top tier.
+    unlisted_files: GitHub may not have listed every changed file, so the PR gets the top tier.
     uncounted: people whose approval doesn't count, and why. Their change requests still block.
     """
     ai_reviewed, ai_reviewer, ai_open, ai_held_back = ai_review_state(cfg, pr, reviews, threads)
+    head = (pr.get("head") or {}).get("sha")
+    ai_outdated = not ai_reviews_of_head(cfg, pr, reviews) and any(
+        r.get("commit_id") == head for r in _ai_reviews(cfg, reviews))
     signals, score = score_signals(cfg, files, ai_reviewed, ai_open, protected_paths, recent=recent)
 
     tier, raised_by = tier_for(cfg, files, score)
@@ -498,7 +514,9 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
         tier = next((t for t in cfg["tiers"] if t["approvals"] > 0), cfg["tiers"][-1])
 
     approved, blocking = human_reviews(cfg, pr, reviews, permissions or {})
-    uncounted = {a: why for a, why in (uncounted or {}).items() if a in approved}
+    still_approved, _ = human_reviews(cfg, pr, [r for r in reviews if not r.get("before_retarget")], permissions or {})
+    uncounted = {**{a: "it was given before the target branch changed, so approve again"
+                    for a in approved if a not in still_approved}, **(uncounted or {})}
     approvers = [a for a in approved if a not in uncounted]
     needed = tier["approvals"]
     cap = cfg["approvals"].get("max_required")
@@ -540,7 +558,7 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
                   ai_open_threads=ai_open, ai_requirement=ai_requirement, blockers=blockers,
                   satisfied=satisfied, auto_merge_eligible=eligible, auto_merge_reason=reason,
                   mode=cfg["mode"], forced_review=forced, raised_by=raised_by,
-                  ai_threads_unknown=threads is None, ai_held_back=ai_held_back,
+                  ai_threads_unknown=threads is None, ai_held_back=ai_held_back, ai_outdated=ai_outdated,
                   github_approvals_required=github_approvals_required,
                   github_approvals=len(approved) + (1 if ai_approved(cfg, reviews) else 0),
                   ai_approved=ai_approved(cfg, reviews),

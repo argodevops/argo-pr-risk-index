@@ -28,11 +28,21 @@ The score picks a tier:
 - **Minimum tiers:** `critical_files.min_tier` keeps chosen paths in a tier whatever their score,
   e.g. `"src/auth/**": high`.
 - **Approvals:** only people with write access count. The author, bots, Copilot and anyone who
-  pushed to the PR (including with **Update branch**) never do, and an outstanding "Request
-  changes" blocks.
+  pushed to the PR (including with **Update branch**) or wrote a commit in it never do, and an
+  outstanding "Request changes" blocks. The action can't tell who is behind a push made by a
+  workflow, or by merging someone else's branch.
+- **Changed target branch:** earlier approvals and Copilot reviews stop counting, so ask for them
+  again. This includes when GitHub changes it because the PR below in a stack was merged and its
+  branch deleted.
+- **Complete diffs only:** a run fails if the PR's history meets the default branch's in more than
+  one place, as GitHub's list of changes can then be incomplete. Merge the default branch into it.
 - **One run, one commit:** a run fails if the PR's latest commit or target branch has changed
-  since it was started. Use the newest run of the check.
-- **Very large PRs:** if GitHub doesn't list every changed file, the PR gets the top tier.
+  since it was started. Use the newest run of the check, and re-run it if it was cancelled.
+  A merged PR isn't scored again.
+- **Default branch only:** a PR to any other branch fails the check, so limit the workflow to the
+  default branch.
+- **Very large PRs:** a PR that changes 300 files or more gets the top tier, as GitHub doesn't list
+  them all.
 - **The PR can't loosen its own rules:** the config is read from the base branch, and a PR
   changing the config or the workflow scores as critical.
 - **Copilot only affects `validation`.** It never sets the score, so its approval can't make a
@@ -139,7 +149,7 @@ GitHub API (`github.py`), the config (`config.py`) and the comment (`report.py`)
 
 ## Releasing
 
-Semantic versioning; repos pin `@v1`.
+Semantic versioning; repos pin `@v2`.
 
 - **Major:** repos must change their workflows, inputs or config.
 - **Minor:** new options, or a change that moves PRs between tiers.

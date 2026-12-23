@@ -23,13 +23,15 @@ from datetime import datetime, timedelta, timezone
 from .config import ConfigError, load_config
 from .github import GitHub, GitHubError
 from .report import MARKER, render, tier_style, to_json
-from .scoring import Recent, ai_reviews_of_head, evaluate, human_reviewers, human_reviews
+from .scoring import (Recent, ai_reviews_of_head, evaluate, human_reviewers, human_reviews,
+                      mark_reviews_before)
 
 RESCORE_POLL_SECONDS = 10
 RESCORE_POLLS = 30
 AI_WAIT_POLL_SECONDS = 15
 STALE_POLL_SECONDS = 5
 STALE_POLLS = 6
+MAX_COMPARE_FILES = 300   # the most files GitHub lists when comparing two commits
 # Without a config-path input, the first of these that exists on the base branch is the config.
 DEFAULT_CONFIG_PATHS = (".github/pr-risk-instructions.yml", ".github/pr-risk.yml")
 
@@ -49,22 +51,26 @@ def run(env: dict, client: GitHub, merge_client: GitHub | None,
     number = pr_event["number"]
     if env.get("PR_RISK_RESCORE") == "true":
         return rescore(env, client, pr_event, sleep)
+    # The result is stored on the commit, which can be in PRs to several branches. Only the default
+    # branch's rules may decide it, or a PR to a branch with looser rules could pass the same commit.
+    target = pr_event["base"]["ref"]
+    if target != (event.get("repository") or {}).get("default_branch"):
+        log("::error::This check only scores PRs to the default branch, and this one targets another. "
+            "Limit the scoring workflow to the default branch with `branches:`.")
+        return 1
     configured = env.get("PR_RISK_CONFIG")
     candidates = [configured] if configured else list(DEFAULT_CONFIG_PATHS)
     workflow_path = env.get("PR_RISK_WORKFLOW_PATH", "")
 
-    pr = client.pull(number)
-    for _ in range(STALE_POLLS):   # GitHub can take a moment to show a push
-        if not out_of_date(pr_event, pr):
-            break
-        sleep(STALE_POLL_SECONDS)
-        pr = client.pull(number)
-    if stop_if_out_of_date(pr_event, pr):
+    pr = up_to_date_pull(client, pr_event, sleep)
+    if pr is None:
         return 1
-    # The tip of the base branch, not the PR's recorded base commit: that stays where the branch
-    # was when the PR was opened or last pushed, so an older PR would be judged by an older (or
-    # no) config. The base branch is just as safe: a PR can't change it.
-    base = pr["base"].get("ref") or pr["base"]["sha"]
+    # The config, files and commits all come from two fixed commits, so changing the PR while this
+    # runs can't change what is scored. The base is the branch's tip, not the PR's recorded base
+    # commit: that stays where the branch was when the PR was opened or last pushed, so an older PR
+    # would be judged by an older (or no) config.
+    head = pr_event["head"]["sha"]
+    base = client.branch_sha(target)
     config_path, text = candidates[0], None
     for path in candidates:
         text = client.file_text(path, base)
@@ -87,8 +93,15 @@ def run(env: dict, client: GitHub, merge_client: GitHub | None,
         else:
             cfg["mode"] = mode
 
-    files = client.files(number)
-    reviews = client.reviews(number)
+    change = client.compare(base, head)
+    files, commits = change["files"], change["commits"]
+    if len(commits) < change["total_commits"]:
+        commits = client.compared_commits(base, head)
+    if diff_may_be_incomplete(client, change["merge_base_commit"]["sha"], commits):
+        log(f"::error::This PR's history meets {target}'s in more than one place, so GitHub's list of changes "
+            f"can be incomplete. Merge {target} into the PR's branch and push.")
+        return 1
+    reviews = current_reviews(client, cfg, number)
     try:
         threads = client.review_threads(number)
     except GitHubError as exc:
@@ -97,10 +110,10 @@ def run(env: dict, client: GitHub, merge_client: GitHub | None,
 
     permissions: dict[str, str] = {}
     look_up_permissions(client, cfg, pr, reviews, permissions)
-    uncounted = approvals_from_pushers(client, cfg, pr, reviews, permissions)
-    unlisted = max(0, (pr.get("changed_files") or 0) - len(files))
+    uncounted = approvals_from_pushers(client, cfg, pr, commits, reviews, permissions, sleep)
+    unlisted = len(files) >= MAX_COMPARE_FILES
     if unlisted:
-        log(f"::warning::GitHub listed {len(files)} of this PR's {pr['changed_files']} files, so it gets the top tier.")
+        log(f"::warning::GitHub lists at most {MAX_COMPARE_FILES} changed files, so this PR gets the top tier.")
     recent = recent_auto_merged(client, cfg, pr, now or datetime.now(timezone.utc))
     try:
         github_required = client.required_approvals(pr["base"]["ref"])
@@ -116,16 +129,17 @@ def run(env: dict, client: GitHub, merge_client: GitHub | None,
     wait = cfg["ai_review"].get("wait_minutes") or 0
     if (wait and threads is not None and not result.ai_reviewed and not result.approvers
             and not pr.get("draft") and not unlisted
+            and not result.ai_outdated   # it reviews pushes, so it won't look again until it's asked
             and (result.ai_requirement
                  or ai_review_would_decide(cfg, pr, files, reviews, threads, protected, permissions, recent))):
         reviews, threads = wait_for_ai_review(client, cfg, pr, number, wait, sleep)
         look_up_permissions(client, cfg, pr, reviews, permissions)
-        uncounted = approvals_from_pushers(client, cfg, pr, reviews, permissions)
+        uncounted = approvals_from_pushers(client, cfg, pr, commits, reviews, permissions, sleep)
         result = evaluate(cfg, pr, files, reviews, threads, protected, permissions, recent, github_required,
                           unlisted, uncounted)
 
-    # Everything above was read over time, so check that it still describes this run's commit and target.
-    if stop_if_out_of_date(pr_event, client.pull(number)):
+    # Don't comment, label or merge on the strength of a commit or target that is no longer the PR's.
+    if up_to_date_pull(client, pr_event, sleep) is None:
         return 1
     body = render(result, cfg, source)
     summary = to_json(result)
@@ -157,7 +171,7 @@ def run(env: dict, client: GitHub, merge_client: GitHub | None,
                 "GITHUB_TOKEN would not start push workflows (e.g. deploys), so auto-merge was not switched on.")
         else:
             try:
-                merge_client.enable_auto_merge(pr["node_id"], cfg["auto_merge"]["method"])
+                merge_client.enable_auto_merge(pr["node_id"], cfg["auto_merge"]["method"], head)
                 log("Auto-merge switched on.")
             except GitHubError as exc:
                 log(f"::warning::Could not switch on auto-merge (is 'Allow auto-merge' on for the repo?): {exc}")
@@ -184,36 +198,74 @@ def out_of_date(pr_event: dict, pr: dict) -> list[str]:
     return changed
 
 
-def stop_if_out_of_date(pr_event: dict, pr: dict) -> bool:
+def up_to_date_pull(client: GitHub, pr_event: dict, sleep) -> dict | None:
+    """The PR, or None (saying why) if this run is out of date."""
+    pr = client.pull(pr_event["number"])
+    for _ in range(STALE_POLLS):   # GitHub can take a moment to show a push
+        if pr.get("merged") or not out_of_date(pr_event, pr):
+            break
+        sleep(STALE_POLL_SECONDS)
+        pr = client.pull(pr_event["number"])
+    if pr.get("merged"):   # the default branch has the change now, so it would compare as empty and score 0
+        log("::error::The PR has been merged, so it isn't scored again. Its comment and label are left as they were.")
+        return None
     changed = out_of_date(pr_event, pr)
-    if changed:
-        log(f"::error::The PR's {' and '.join(changed)} changed after this run was started, so it can't score it. "
-            "Use the newest run of this check. If there isn't one, push a commit or change a label to start it.")
-    return bool(changed)
+    if not changed:
+        return pr
+    log(f"::error::The PR's {' and '.join(changed)} changed after this run was started, so it can't score it. "
+        "Use the newest run of this check, and re-run it if it was cancelled. If there isn't one, push a "
+        "commit or change a label to start it.")
+    return None
 
 
-def approvals_from_pushers(client: GitHub, cfg: dict, pr: dict, reviews: list[dict],
-                           permissions: dict) -> dict[str, str]:
+def current_reviews(client: GitHub, cfg: dict, number: int) -> list[dict]:
+    """The PR's reviews, with those from before its target branch last changed marked."""
+    reviews = client.reviews(number)
+    return mark_reviews_before(reviews, client.retargeted_at(number)) if reviews else reviews
+
+
+def diff_may_be_incomplete(client: GitHub, merge_base: str, commits: list[dict]) -> bool:
+    """Whether the PR and the default branch have more than one latest common commit.
+
+    GitHub lists the changes since one of them, so it can leave out changes since another.
+    """
+    shas = {c["sha"] for c in commits}
+    shared = {p["sha"] for c in commits for p in c["parents"]} - shas - {merge_base}
+    return any(client.compare(merge_base, sha)["status"] not in ("behind", "identical") for sha in sorted(shared))
+
+
+def approvals_from_pushers(client: GitHub, cfg: dict, pr: dict, commits: list[dict], reviews: list[dict],
+                           permissions: dict, sleep) -> dict[str, str]:
     """Approvers whose approval doesn't count because they pushed to the PR, or wrote a commit in it.
 
     Commits name their author, which anyone can set, so the branch's activity says who really pushed.
+    It can't tell who is behind a push made by a workflow or by merging someone else's branch.
     """
     approvers, _ = human_reviews(cfg, pr, reviews, permissions)
     if not approvers:
         return {}
     try:
-        commits = client.commits(pr["number"])
-        activity = client.branch_activity(pr["head"]["repo"]["full_name"], pr["head"]["ref"])
+        for _ in range(STALE_POLLS):   # GitHub can take a moment to show a push
+            activity = client.branch_activity(pr["head"]["repo"]["full_name"], pr["head"]["ref"])
+            if any(a.get("after") == pr["head"]["sha"] for a in activity):
+                break
+            sleep(STALE_POLL_SECONDS)
+        else:
+            raise GitHubError(0, "the push of the latest commit isn't in the branch's activity")
     except (GitHubError, KeyError, TypeError) as exc:   # TypeError: the fork was deleted, so repo is null
         log(f"::warning::Could not read who pushed to this PR, so approvals aren't counted: {exc}")
-        return {a: "couldn't check who pushed to this PR" for a in approvers}
+        temporary = isinstance(exc, GitHubError) and exc.temporary
+        return {a: "couldn't check who pushed to this PR" + (", so re-run this check" if temporary else "")
+                for a in approvers}
     shas = {c["sha"] for c in commits}
-    all_listed = (pr.get("commits") or 0) <= len(commits)
-    # Only pushes that brought in the PR's own commits: a branch name can be used again.
-    people = [a.get("actor") for a in activity if a.get("after") in shas or not all_listed]
-    people += [c.get(role) for c in commits for role in ("author", "committer")]
+    # Every push since the PR was opened, as a later rebase can hide whose work it was. Of the pushes
+    # before that, only those that brought in the PR's own commits: a branch can be used again.
+    people = [a.get("actor") for a in activity
+              if a.get("after") in shas or a["timestamp"] >= pr["created_at"]]
     pushed = {(p or {}).get("login") for p in people}
-    return {a: "they pushed to this PR" for a in approvers if a in pushed}
+    wrote = {(c.get(role) or {}).get("login") for c in commits for role in ("author", "committer")}
+    return {a: "they pushed to this PR" if a in pushed else "they wrote a commit in this PR"
+            for a in approvers if a in pushed | wrote}
 
 
 def ai_review_would_decide(cfg: dict, pr: dict, files: list[dict], reviews: list[dict],
@@ -235,13 +287,8 @@ def ai_review_would_decide(cfg: dict, pr: dict, files: list[dict], reviews: list
 def look_up_permissions(client: GitHub, cfg: dict, pr: dict, reviews: list[dict], permissions: dict) -> None:
     """Add the repo permission of each reviewer not already in `permissions`."""
     for login in human_reviewers(cfg, pr, reviews):
-        if login in permissions:
-            continue
-        try:
+        if login not in permissions:   # if it can't be read, the run fails: they may have asked for changes
             permissions[login] = client.permission(login)
-        except GitHubError as exc:
-            log(f"::warning::Could not read {login}'s permission, so their review isn't counted: {exc}")
-            permissions[login] = "none"
 
 
 def wait_for_ai_review(client: GitHub, cfg: dict, pr: dict, number: int, minutes: float,
@@ -256,7 +303,7 @@ def wait_for_ai_review(client: GitHub, cfg: dict, pr: dict, number: int, minutes
     reviews: list[dict] = []
     for _ in range(max(1, round(minutes * 60 / AI_WAIT_POLL_SECONDS))):
         sleep(AI_WAIT_POLL_SECONDS)
-        reviews = client.reviews(number)
+        reviews = current_reviews(client, cfg, number)
         if ai_reviews_of_head(cfg, pr, reviews):   # approve or comment: either way it has looked
             log("AI review arrived.")
             break
@@ -309,15 +356,27 @@ def rescore(env: dict, client: GitHub, pr_event: dict, sleep) -> int:
     """Re-run the latest pull_request_target run of the scoring workflow for this PR's head commit."""
     workflow = os.path.basename(env.get("PR_RISK_WORKFLOW_PATH") or ".github/workflows/pr-risk.yml")
     head = pr_event["head"]["sha"]
+    repo = (pr_event["head"].get("repo") or {}).get("full_name")
     try:
         for _ in range(RESCORE_POLLS):
-            runs = client.workflow_runs(workflow, head, "pull_request_target")
+            # Another PR can have the same commit, so only look at runs for this PR's branch.
+            runs = [r for r in client.workflow_runs(workflow, head, "pull_request_target")
+                    if r.get("head_branch") == pr_event["head"]["ref"]
+                    and (r.get("head_repository") or {}).get("full_name") == repo]
             if not runs:
                 log(f"::warning::No pull_request_target run of {workflow} for {head[:7]} to re-run. "
                     "Is that workflow triggered by pull_request_target?")
                 return 0
             latest = runs[0]
             if latest.get("status") == "completed":
+                pr = client.pull(pr_event["number"])
+                if pr.get("merged"):
+                    log("::notice::The PR has been merged, so there is nothing to re-score.")
+                    return 0
+                if pr["head"]["sha"] != head:
+                    # That run is for an old commit. It would cancel the new commit's run, then fail.
+                    log(f"::notice::The PR has moved on from {head[:7]}, so its newest run will read this review.")
+                    return 0
                 client.rerun(latest["id"])
                 log(f"Re-running {workflow} run {latest['id']} to re-score the PR.")
                 return 0
@@ -339,7 +398,12 @@ def main() -> int:
     client = GitHub(token, env["GITHUB_REPOSITORY"], api)
     merge_token = env.get("PR_RISK_MERGE_TOKEN")
     merge_client = GitHub(merge_token, env["GITHUB_REPOSITORY"], api) if merge_token else None
-    return run(env, client, merge_client)
+    try:
+        return run(env, client, merge_client)
+    except GitHubError as exc:
+        advice = ", so re-run this check" if exc.temporary else ""
+        log(f"::error::Could not finish{advice}: {exc}")
+        return 1
 
 
 if __name__ == "__main__":
