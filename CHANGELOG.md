@@ -6,7 +6,8 @@ release. See [Releasing](README.md#releasing) for what counts as major, minor an
 ## 2.0.0
 
 **To upgrade:** limit the scoring workflow to the default branch with `branches:`, add `edited` to
-its `types`, and change `@v1` to `@v2` in both workflows. The [examples](examples) show all three.
+its `types`, add `pull-requests: read` to the re-score workflow's permissions, and change `@v1` to
+`@v2` in both workflows. The [examples](examples) show all of this.
 Pull requests to other branches now fail the check. Expect some approvals that used to count not
 to, as below.
 
