@@ -224,3 +224,17 @@ def test_branch_activity_follows_the_cursor():
     gh._send = send
     assert [a["after"] for a in gh.branch_activity("fork/r", "feat/a&b")] == ["b", "a"]
     assert urls[0] == "https://api.github.com/repos/fork/r/activity?ref=refs%2Fheads%2Ffeat%2Fa%26b&per_page=100"
+
+
+def test_branch_activity_never_sends_the_token_elsewhere():
+    gh = GitHub("t", "o/r")
+    gh._send = lambda method, url, body=None: ([], '<https://api.github.com.evil.example/x>; rel="next"')
+    with pytest.raises(GitHubError):
+        gh.branch_activity("o/r", "main")
+
+
+def test_a_file_name_cannot_write_its_own_comment():
+    name = "src/a`\n### Risk: low | x\r\u2028.py"
+    body, _ = comment(ENFORCE + "signals: {critical_files: {paths: {'**': 100}, min_tier: {'**': high}}}\n", [f(name)])
+    assert "\n### Risk: low" not in body
+    assert "`src/a??### Risk: low ? x??.py`" in body

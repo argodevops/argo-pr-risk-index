@@ -12,15 +12,15 @@ def commit(sha, author, committer=None):
     return {"sha": sha, "author": {"login": author}, "committer": {"login": committer or author}}
 
 
-def push(after, actor):
-    return {"after": after, "actor": {"login": actor}, "activity_type": "push"}
+def push(after, actor, at="2025-12-01T00:00:00Z"):   # before the PR was opened, unless a test says otherwise
+    return {"after": after, "actor": {"login": actor}, "activity_type": "push", "timestamp": at}
 
 
 class FakeGitHub:
     def __init__(self, config=None, files=None, reviews=None, threads=None, labels=(), auto_merge=None,
                  threads_error=False, permissions=None, recent=None, pr_files=None, login="merge-app[bot]",
-                 runs=None, configs=None, review_batches=None, required_approvals=0, pulls=None, changed_files=None,
-                 commits=None, activity=None, commit_count=None):
+                 runs=None, configs=None, review_batches=None, required_approvals=0, pulls=None,
+                 commits=None, activity=None, commit_count=None, retargeted=""):
         self.config = config
         self._files = files or [{"filename": "README.md", "additions": 3, "deletions": 0}]
         self._reviews = reviews or []
@@ -45,14 +45,23 @@ class FakeGitHub:
         self.reruns = []
         self.searches = []
         self.pulls = list(pulls or [("head", "main")])     # successive (head sha, base ref) answers
-        self.changed_files = changed_files
+        self.retargeted = retargeted
+        self.compared = []
         self._commits = commits if commits is not None else [commit("head", "alice")]
         self._activity = activity if activity is not None else [push("head", "alice")]
         self.commit_count = commit_count
         self.activity_calls = []
 
-    def commits(self, number):
-        return self._commits
+    def branch_sha(self, branch):
+        return f"tip-of-{branch}"
+
+    def compare(self, base_sha, head_sha):
+        self.compared.append((base_sha, head_sha))
+        return {"files": self._files, "commits": self._commits,
+                "total_commits": len(self._commits) if self.commit_count is None else self.commit_count}
+
+    def retargeted_at(self, number):
+        return self.retargeted
 
     def branch_activity(self, repo, branch):
         self.activity_calls.append((repo, branch))
@@ -65,8 +74,7 @@ class FakeGitHub:
         return {"number": number, "node_id": "PR_1", "user": {"login": "alice"}, "draft": False,
                 "head": {"sha": head, "ref": "topic", "repo": {"full_name": "o/r"}},
                 "base": {"sha": "base", "ref": base},
-                "changed_files": len(self._files) if self.changed_files is None else self.changed_files,
-                "commits": len(self._commits) if self.commit_count is None else self.commit_count, "auto_merge": self.auto_merge,
+                "created_at": "2025-12-15T00:00:00Z", "auto_merge": self.auto_merge,
                 "labels": [{"name": l} for l in self.labels]}
 
     def file_text(self, path, ref):
@@ -76,7 +84,8 @@ class FakeGitHub:
         return self.config
 
     def files(self, number):
-        return self._pr_files.get(number, self._files) if number != 7 else self._files
+        assert number != 7, "this PR's files must come from its fixed commits"
+        return self._pr_files.get(number, self._files)
 
     def reviews(self, number):
         if self.review_batches:
@@ -102,8 +111,8 @@ class FakeGitHub:
     def set_risk_label(self, number, current, wanted, all_labels):
         self.label_calls.append((current, wanted))
 
-    def enable_auto_merge(self, node_id, method):
-        self.auto_merge_calls.append((node_id, method))
+    def enable_auto_merge(self, node_id, method, head_sha):
+        self.auto_merge_calls.append((node_id, method, head_sha))
 
     def disable_auto_merge(self, node_id):
         self.disable_calls.append(node_id)
@@ -132,7 +141,8 @@ class FakeGitHub:
 @pytest.fixture
 def env(tmp_path):
     event = tmp_path / "event.json"
-    event.write_text(json.dumps({"pull_request": {"number": 7, "head": {"sha": "head"}, "base": {"ref": "main"}}}))
+    event.write_text(json.dumps({"pull_request": {"number": 7, "head": {"sha": "head"}, "base": {"ref": "main"}},
+                                 "repository": {"default_branch": "main"}}))
     return {"GITHUB_EVENT_PATH": str(event), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
             "GITHUB_OUTPUT": str(tmp_path / "out.txt")}
 
@@ -140,7 +150,7 @@ def env(tmp_path):
 def test_reads_config_from_base_and_comments(env, tmp_path):
     gh = FakeGitHub()
     assert run(env, gh, None) == 0
-    assert gh.config_refs == [(".github/pr-risk-instructions.yml", "main"), (".github/pr-risk.yml", "main")]
+    assert gh.config_refs == [(".github/pr-risk-instructions.yml", "tip-of-main"), (".github/pr-risk.yml", "tip-of-main")]
     assert MARKER in gh.comments[0]
     assert "defaults (no config" in gh.comments[0]
     assert gh.label_calls == [([], "risk:none")]
@@ -167,7 +177,7 @@ def test_enforce_auto_merges_with_merge_token_only(env, capsys):
     assert "no merge-token" in capsys.readouterr().out
     merge = FakeGitHub()
     assert run(env, gh, merge) == 0
-    assert merge.auto_merge_calls == [("PR_1", "squash")]
+    assert merge.auto_merge_calls == [("PR_1", "squash", "head")]
 
 
 def test_does_not_re_enable_auto_merge(env):
@@ -343,7 +353,7 @@ def test_prefers_pr_risk_instructions(env):
     gh = FakeGitHub(configs={".github/pr-risk-instructions.yml": ENFORCE, ".github/pr-risk.yml": "version: 1\n"},
                     files=MEDIUM)
     assert run(env, gh, None) == 1                       # enforce, from the instructions file
-    assert gh.config_refs == [(".github/pr-risk-instructions.yml", "main")]
+    assert gh.config_refs == [(".github/pr-risk-instructions.yml", "tip-of-main")]
     assert "`.github/pr-risk-instructions.yml` on the base branch" in gh.comments[0]
 
 
@@ -357,7 +367,7 @@ def test_config_path_input_reads_only_that_file(env):
     gh = FakeGitHub(configs={"ci/risk.yml": ENFORCE, ".github/pr-risk-instructions.yml": "version: 1\n"},
                     files=MEDIUM)
     assert run({**env, "PR_RISK_CONFIG": "ci/risk.yml"}, gh, None) == 1
-    assert gh.config_refs == [("ci/risk.yml", "main")]
+    assert gh.config_refs == [("ci/risk.yml", "tip-of-main")]
 
 
 def test_adding_the_instructions_file_is_critical(env):
@@ -457,7 +467,7 @@ def test_config_is_read_from_the_tip_of_the_base_branch(env):
     # The PR's recorded base commit predates the config (as on ols#4); the branch tip has it.
     gh = FakeGitHub(configs={".github/pr-risk-instructions.yml": ENFORCE}, files=MEDIUM)
     assert run(env, gh, None) == 1                      # enforce, from main's current config
-    assert all(ref == "main" for _, ref in gh.config_refs)
+    assert all(ref == "tip-of-main" for _, ref in gh.config_refs)
 
 
 # ---------------------------------------------------------------- 1.4.0: a result only counts for what was scored
@@ -501,7 +511,8 @@ def approved(**kwargs):
      "commits": [commit("c1", "alice"), commit("head", "alice")]},             # pushed an earlier commit
     {"commits": [commit("head", "bob")]},                                      # wrote it, someone else pushed
     {"commits": [commit("head", "alice", "bob")]},
-    {"activity": [push("unlisted", "bob")], "commit_count": 251},              # too many commits to list
+    {"activity": [push("head", "alice"), push("unlisted", "bob")], "commit_count": 251},   # too many to list
+    {"activity": [push("head", "alice"), push("rebased-away", "bob", at="2025-12-20T00:00:00Z")]},
 ])
 def test_an_approval_from_someone_who_pushed_does_not_count(env, kwargs):
     gh = approved(**kwargs)
@@ -538,9 +549,55 @@ def test_a_change_request_from_someone_who_pushed_still_blocks(env):
     assert "Changes requested" in gh.comments[0]
 
 
-def test_files_github_did_not_list_need_the_top_tier(env):
-    gh, merge = FakeGitHub(config=ENFORCE, changed_files=3), FakeGitHub()
-    assert run(env, gh, merge) == 1
-    assert "Risk: high" in gh.comments[0] and "GitHub didn't list 2 changed files" in gh.comments[0]
+def test_approvals_do_not_count_until_the_latest_push_is_listed(env, capsys):
+    gh, waits = approved(activity=[push("older", "alice")]), []
+    assert run(env, gh, None, sleep=waits.append) == 1
+    assert waits == [5] * 6
+    assert "isn't in the branch's activity" in capsys.readouterr().out
+
+
+def test_scores_fixed_commits(env):
+    gh = FakeGitHub()
+    run(env, gh, None)
+    assert gh.compared == [("tip-of-main", "head")]
+
+
+@pytest.mark.parametrize("event", [
+    {"base": "loose", "default": "main"},
+    {"base": "main", "default": None},
+])
+def test_only_prs_to_the_default_branch_can_pass(env, tmp_path, capsys, event):
+    path = tmp_path / "event.json"
+    path.write_text(json.dumps({"pull_request": {"number": 7, "head": {"sha": "head"}, "base": {"ref": event["base"]}},
+                                "repository": {"default_branch": event["default"]}}))
+    gh = FakeGitHub(pulls=[("head", event["base"])])
+    assert run(env, gh, None) == 1
+    assert "only scores PRs to the default branch" in capsys.readouterr().out
+    assert gh.config_refs == gh.comments == []
+
+
+@pytest.mark.parametrize("retargeted,passes", [("", True), ("2025-12-31T00:00:00Z", True), ("2026-01-02T00:00:00Z", False)])
+@pytest.mark.parametrize("files,who", [(MEDIUM, "bob"), (LOW, "copilot")])
+def test_approvals_from_before_a_change_of_target_do_not_count(env, retargeted, passes, files, who):
+    gh = FakeGitHub(config=ENFORCE, files=files, reviews=[approval("bob") if who == "bob" else COPILOT_HEAD],
+                    permissions={"bob": "write"}, retargeted=retargeted)
+    assert run(env, gh, None) == (0 if passes else 1)
+
+
+def test_change_requests_from_before_a_change_of_target_still_block(env):
+    gh = FakeGitHub(config=ENFORCE, files=LOW, reviews=[dict(approval("bob"), state="CHANGES_REQUESTED")],
+                    permissions={"bob": "write"}, retargeted="2026-01-02T00:00:00Z")
+    assert run(env, gh, None) == 1
+    assert "Changes requested" in gh.comments[0]
+
+
+@pytest.mark.parametrize("count,tier", [(299, "none"), (300, "high")])
+def test_too_many_files_to_list_need_the_top_tier(env, count, tier):
+    cfg = ENFORCE + "signals:\n  surface_area: {weight: 0}\n"
+    files = [{"filename": f"docs/{i}.md", "additions": 0, "deletions": 0} for i in range(count)]
+    gh, merge = FakeGitHub(config=cfg, files=files), FakeGitHub()
+    assert run(env, gh, merge) == (1 if tier == "high" else 0)
+    assert f"Risk: {tier}" in gh.comments[0]
+    assert ("too many files for GitHub to list" in gh.comments[0]) is (tier == "high")
     assert "How to lower this score" not in gh.comments[0]
-    assert merge.auto_merge_calls == []
+    assert bool(merge.auto_merge_calls) is (tier == "none")

@@ -73,9 +73,19 @@ class GitHub:
     def reviews(self, number: int) -> list[dict]:
         return self.paged(f"repos/{self.repo}/pulls/{number}/reviews")
 
-    def commits(self, number: int) -> list[dict]:
-        """The PR's commits. GitHub lists at most 250."""
-        return self.paged(f"repos/{self.repo}/pulls/{number}/commits")
+    def branch_sha(self, branch: str) -> str:
+        """The commit at the tip of a branch (never of a tag with the same name)."""
+        return self.rest("GET", f"repos/{self.repo}/git/ref/heads/{urllib.parse.quote(branch)}")["object"]["sha"]
+
+    def compare(self, base_sha: str, head_sha: str) -> dict:
+        """What merging one commit into another would change: `files` (at most 300), `commits` (at
+        most 250) and `total_commits`. Commits never change, so neither does the answer."""
+        return self.rest("GET", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
+
+    def retargeted_at(self, number: int) -> str:
+        """When the PR's target branch last changed, or "" if it never has."""
+        return max((e["created_at"] for e in self.paged(f"repos/{self.repo}/issues/{number}/events")
+                    if e.get("event") == "base_ref_changed"), default="")
 
     def branch_activity(self, repo: str, branch: str) -> list[dict]:
         """Every push to a branch, newest first, with who made it (`actor`) and its new tip (`after`)."""
@@ -86,6 +96,8 @@ class GitHub:
             out.extend(batch or [])
             following = re.search(r'<([^>]+)>;\s*rel="next"', link)
             url = following.group(1) if following else None
+            if url and not url.startswith(f"{self.api}/"):   # the token goes with the request
+                raise GitHubError(0, "the next page is not on the GitHub API")
         return out
 
     def file_text(self, path: str, ref: str) -> str | None:
@@ -201,12 +213,15 @@ class GitHub:
         if wanted not in current:
             self.rest("POST", f"repos/{self.repo}/issues/{number}/labels", {"labels": [wanted]})
 
-    def enable_auto_merge(self, node_id: str, method: str) -> None:
+    def enable_auto_merge(self, node_id: str, method: str, head_sha: str) -> None:
+        """Switch on auto-merge, unless the PR has moved on from this commit."""
         self.graphql(
-            """mutation($id: ID!, $method: PullRequestMergeMethod!) {
-                 enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method}) { clientMutationId }
+            """mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) {
+                 enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, expectedHeadOid: $head}) {
+                   clientMutationId
+                 }
                }""",
-            {"id": node_id, "method": method.upper()},
+            {"id": node_id, "method": method.upper(), "head": head_sha},
         )
 
     def disable_auto_merge(self, node_id: str) -> None:

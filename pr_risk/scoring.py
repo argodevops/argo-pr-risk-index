@@ -56,8 +56,13 @@ def first_match(mapping: dict | None, name: str):
     return None
 
 
+def code(name: str) -> str:
+    """A file name as inline code. Anyone can name a file, so it must not be able to end the code or the line."""
+    return "`" + re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029`|]", "?", name) + "`"
+
+
 def _list_files(names: list[str]) -> str:
-    return ", ".join(f"`{n}`" for n in names[:3]) + (f" +{len(names) - 3} more" if len(names) > 3 else "")
+    return ", ".join(code(n) for n in names[:3]) + (f" +{len(names) - 3} more" if len(names) > 3 else "")
 
 
 # ---------------------------------------------------------------- results
@@ -100,7 +105,7 @@ class Result:
     mode: str
     forced_review: bool
     raised_by: list[str] = field(default_factory=list)   # files whose min_tier raised the tier
-    unlisted_files: int = 0              # changed files GitHub did not list, so they could not be scored
+    unlisted_files: bool = False         # GitHub may not have listed every changed file
     uncounted: dict[str, str] = field(default_factory=dict)   # approver -> why the approval does not count
     ai_threads_unknown: bool = False
     ai_held_back: bool = False        # the AI reviewed the latest commit but didn't approve (require_approval)
@@ -374,6 +379,21 @@ def ai_review_state(cfg: dict, pr: dict, reviews: list[dict],
     return reviewed and not held_back, reviewer, open_threads, held_back
 
 
+def reviews_of_this_target(cfg: dict, reviews: list[dict], retargeted_at: str) -> list[dict]:
+    """The reviews without approvals given before the PR's target branch last changed.
+
+    Those looked at a different change. Requests for changes still stand.
+    """
+    out = []
+    for r in reviews:
+        if r.get("state") != "CHANGES_REQUESTED" and (r.get("submitted_at") or "") <= retargeted_at:
+            if normalise_login((r.get("user") or {}).get("login")) in _ai_names(cfg):
+                continue
+            r = {**r, "state": "DISMISSED"}
+        out.append(r)
+    return out
+
+
 def human_reviewers(cfg: dict, pr: dict, reviews: list[dict]) -> list[str]:
     """Logins whose reviews could count, before their repo permission is checked."""
     ai_names = {normalise_login(r) for r in cfg["ai_review"].get("reviewers") or []}
@@ -473,7 +493,7 @@ def score_signals(cfg: dict, files: list[dict], ai_reviewed: bool, ai_open: int,
 def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], threads: list[dict] | None,
              protected_paths: list[str] | None = None, permissions: dict[str, str] | None = None,
              recent: Recent | None = None, github_approvals_required: int = 0,
-             unlisted_files: int = 0, uncounted: dict[str, str] | None = None) -> Result:
+             unlisted_files: bool = False, uncounted: dict[str, str] | None = None) -> Result:
     """Score and judge a PR.
 
     threads: the PR's review threads, or None when they couldn't be read.
@@ -481,8 +501,7 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
     recent: the author's recently auto-merged PRs, counted towards size.
     github_approvals_required: approvals the base branch's rulesets require. GitHub enforces
     these itself; they're reported, and don't change whether this check passes.
-    unlisted_files: changed files GitHub didn't list. Nobody knows what they are, so the PR gets
-    the top tier.
+    unlisted_files: GitHub may not have listed every changed file, so the PR gets the top tier.
     uncounted: people whose approval doesn't count, and why. Their change requests still block.
     """
     ai_reviewed, ai_reviewer, ai_open, ai_held_back = ai_review_state(cfg, pr, reviews, threads)

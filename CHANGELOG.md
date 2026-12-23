@@ -5,16 +5,24 @@ release. See [Releasing](README.md#releasing) for what counts as major, minor an
 
 ## 1.4.0
 
-- **A result only counts for what was scored:** a run fails, in advisory mode too, if the PR's
-  latest commit or target branch is no longer the one it was started for. Use the newest run of
-  the check. If the target branch changed and there is no newer run, push a commit or change a
-  label, or add `edited` to the scoring workflow's `types` as in the example.
+- **A result only counts for what was scored.** The config, files and commits are read from two
+  fixed commits: the one the run was started for, and the tip of the default branch. A run fails,
+  in advisory mode too, if the PR's latest commit or target branch has changed since it was
+  started. Use the newest run of the check. If the target branch changed and there is no newer
+  run, push a commit or change a label.
+- **Only PRs to the default branch can pass.** The result is stored on the commit, which can be in
+  PRs to several branches. Set `branches:` in the scoring workflow, as the example does, so that
+  it doesn't run on the others.
 - **Approvals from people who pushed to the PR don't count**, including with **Update branch**,
   because they would be approving their own change. The comment says so. The token needs
   `contents: read`, which reading the config already needs. If the pushes can't be read,
   approvals don't count.
-- **Every changed file is considered:** a PR with more files than GitHub lists gets the top tier.
-- **Fix:** path patterns match file names that contain a line break.
+- **Approvals from before the target branch changed don't count.** Change requests still do.
+- **Very large PRs:** a PR that changes 300 files or more gets the top tier, as GitHub doesn't
+  list them all.
+- **Auto-merge** is only switched on for the commit that was scored.
+- **Fix:** path patterns match file names that contain a line break, and such a name can't change
+  the layout of the comment.
 
 ## 1.3.1
 
