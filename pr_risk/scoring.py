@@ -108,6 +108,7 @@ class Result:
     unlisted_files: bool = False         # GitHub may not have listed every changed file
     uncounted: dict[str, str] = field(default_factory=dict)   # approver -> why the approval does not count
     ai_threads_unknown: bool = False
+    ai_outdated: bool = False         # the AI reviewed the latest commit, but before the target branch changed
     ai_held_back: bool = False        # the AI reviewed the latest commit but didn't approve (require_approval)
     github_approvals_required: int = 0   # approvals the branch's rulesets require, Copilot's counting
     github_approvals: int = 0            # approvals GitHub would count now
@@ -339,14 +340,15 @@ def _ai_names(cfg: dict) -> set[str]:
 
 def _ai_reviews(cfg: dict, reviews: list[dict]) -> list[dict]:
     names = _ai_names(cfg)
-    return sorted((r for r in reviews if normalise_login((r.get("user") or {}).get("login")) in names),
+    return sorted((r for r in reviews if normalise_login((r.get("user") or {}).get("login")) in names
+                   and (r.get("user") or {}).get("type") == "Bot"),
                   key=lambda r: r.get("submitted_at") or "")
 
 
 def ai_reviews_of_head(cfg: dict, pr: dict, reviews: list[dict]) -> list[dict]:
     """The AI reviewer's reviews of the PR's latest commit, oldest first."""
     head = (pr.get("head") or {}).get("sha")
-    return [r for r in _ai_reviews(cfg, reviews) if r.get("commit_id") == head]
+    return [r for r in _ai_reviews(cfg, reviews) if r.get("commit_id") == head and not r.get("before_retarget")]
 
 
 def ai_approved(cfg: dict, reviews: list[dict]) -> bool:
@@ -379,19 +381,11 @@ def ai_review_state(cfg: dict, pr: dict, reviews: list[dict],
     return reviewed and not held_back, reviewer, open_threads, held_back
 
 
-def reviews_of_this_target(cfg: dict, reviews: list[dict], retargeted_at: str) -> list[dict]:
-    """The reviews without approvals given before the PR's target branch last changed.
-
-    Those looked at a different change. Requests for changes still stand.
-    """
-    out = []
-    for r in reviews:
-        if r.get("state") != "CHANGES_REQUESTED" and (r.get("submitted_at") or "") <= retargeted_at:
-            if normalise_login((r.get("user") or {}).get("login")) in _ai_names(cfg):
-                continue
-            r = {**r, "state": "DISMISSED"}
-        out.append(r)
-    return out
+def mark_reviews_before(reviews: list[dict], retargeted_at: str) -> list[dict]:
+    """Mark the reviews from before the PR's target branch last changed: they looked at a different
+    change, so they can't approve this one. Requests for changes still stand."""
+    return [{**r, "before_retarget": True} if (r.get("submitted_at") or "") <= retargeted_at else r
+            for r in reviews]
 
 
 def human_reviewers(cfg: dict, pr: dict, reviews: list[dict]) -> list[str]:
@@ -505,6 +499,9 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
     uncounted: people whose approval doesn't count, and why. Their change requests still block.
     """
     ai_reviewed, ai_reviewer, ai_open, ai_held_back = ai_review_state(cfg, pr, reviews, threads)
+    head = (pr.get("head") or {}).get("sha")
+    ai_outdated = not ai_reviews_of_head(cfg, pr, reviews) and any(
+        r.get("commit_id") == head for r in _ai_reviews(cfg, reviews))
     signals, score = score_signals(cfg, files, ai_reviewed, ai_open, protected_paths, recent=recent)
 
     tier, raised_by = tier_for(cfg, files, score)
@@ -517,7 +514,9 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
         tier = next((t for t in cfg["tiers"] if t["approvals"] > 0), cfg["tiers"][-1])
 
     approved, blocking = human_reviews(cfg, pr, reviews, permissions or {})
-    uncounted = uncounted or {}
+    still_approved, _ = human_reviews(cfg, pr, [r for r in reviews if not r.get("before_retarget")], permissions or {})
+    uncounted = {**{a: "it was given before the target branch changed, so approve again"
+                    for a in approved if a not in still_approved}, **(uncounted or {})}
     approvers = [a for a in approved if a not in uncounted]
     needed = tier["approvals"]
     cap = cfg["approvals"].get("max_required")
@@ -559,7 +558,7 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
                   ai_open_threads=ai_open, ai_requirement=ai_requirement, blockers=blockers,
                   satisfied=satisfied, auto_merge_eligible=eligible, auto_merge_reason=reason,
                   mode=cfg["mode"], forced_review=forced, raised_by=raised_by,
-                  ai_threads_unknown=threads is None, ai_held_back=ai_held_back,
+                  ai_threads_unknown=threads is None, ai_held_back=ai_held_back, ai_outdated=ai_outdated,
                   github_approvals_required=github_approvals_required,
                   github_approvals=len(approved) + (1 if ai_approved(cfg, reviews) else 0),
                   ai_approved=ai_approved(cfg, reviews),

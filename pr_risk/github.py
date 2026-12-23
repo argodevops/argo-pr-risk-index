@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 
 
+MAX_COMMIT_PAGES = 50
 RETRY_AFTER_SECONDS = (1, 3)   # a read that fails on GitHub's side or the network is tried again
 
 
@@ -19,6 +20,8 @@ class GitHubError(RuntimeError):
     def __init__(self, status: int, message: str):
         super().__init__(f"GitHub API {status}: {message}")
         self.status = status
+        # Trying again won't fix a refusal, unless it was for asking too often.
+        self.temporary = not 400 <= status < 500 or status == 429 or "rate limit" in message.lower()
 
 
 class GitHub:
@@ -29,11 +32,11 @@ class GitHub:
 
     # -------------------------------------------------------------- transport
     def _request(self, method: str, url: str, body: dict | None = None):
-        return self._send(method, url, body)[0]
+        return self._send(method, url, body, retry=method == "GET")[0]
 
-    def _send(self, method: str, url: str, body: dict | None = None) -> tuple:
-        """The decoded response and its Link header. Reads are retried; writes might have worked, so aren't."""
-        for wait in RETRY_AFTER_SECONDS if method == "GET" else ():
+    def _send(self, method: str, url: str, body: dict | None = None, retry: bool = True) -> tuple:
+        """The decoded response and its Link header. Only retry reads: a write that failed might have worked."""
+        for wait in RETRY_AFTER_SECONDS if retry else ():
             try:
                 return self._send_once(method, url, body)
             except GitHubError as exc:
@@ -56,10 +59,13 @@ class GitHub:
                 raw = resp.read()
                 return (json.loads(raw) if raw else None), resp.headers.get("Link") or ""
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:500]
+            try:
+                detail = exc.read().decode(errors="replace")[:500]
+            except (OSError, http.client.HTTPException):
+                detail = "(no details)"
             raise GitHubError(exc.code, detail) from exc
-        except (OSError, http.client.HTTPException) as exc:   # no answer: timed out, dropped or cut short
-            raise GitHubError(0, f"no answer: {exc}") from exc
+        except (OSError, http.client.HTTPException, ValueError) as exc:   # timed out, dropped, cut short or not JSON
+            raise GitHubError(0, f"no usable answer: {exc}") from exc
 
     def rest(self, method: str, path: str, body: dict | None = None):
         return self._request(method, f"{self.api}/{path.lstrip('/')}", body)
@@ -75,7 +81,8 @@ class GitHub:
             page += 1
 
     def graphql(self, query: str, variables: dict) -> dict:
-        result = self._request("POST", f"{self.api}/graphql", {"query": query, "variables": variables})
+        read = not query.lstrip().startswith("mutation")
+        result = self._send("POST", f"{self.api}/graphql", {"query": query, "variables": variables}, retry=read)[0]
         if result.get("errors"):
             raise GitHubError(200, json.dumps(result["errors"])[:500])
         return result["data"]
@@ -96,13 +103,26 @@ class GitHub:
 
     def compare(self, base_sha: str, head_sha: str) -> dict:
         """What merging one commit into another would change: `files` (at most 300), `commits` (at
-        most 250) and `total_commits`. Commits never change, so neither does the answer."""
+        most 250), `total_commits`, `merge_base_commit` and `status`. Commits never change, so neither does the answer."""
         return self.rest("GET", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
 
+    def compared_commits(self, base_sha: str, head_sha: str) -> list[dict]:
+        """Every commit in a comparison, for when `compare` didn't list them all."""
+        out, page = [], 1
+        while True:
+            batch = self.rest("GET", f"repos/{self.repo}/compare/{base_sha}...{head_sha}?per_page=100&page={page}")
+            out.extend(batch["commits"])
+            if len(out) >= batch["total_commits"]:
+                return out
+            if not batch["commits"] or page >= MAX_COMMIT_PAGES:
+                raise GitHubError(0, f"only {len(out)} of {batch['total_commits']} commits could be listed")
+            page += 1
+
     def retargeted_at(self, number: int) -> str:
-        """When the PR's target branch last changed, or "" if it never has."""
+        """When the PR's target branch last changed, or "" if it never has. GitHub changes it itself
+        when the target is another PR's branch and that is deleted."""
         return max((e["created_at"] for e in self.paged(f"repos/{self.repo}/issues/{number}/events")
-                    if e.get("event") == "base_ref_changed"), default="")
+                    if e.get("event") in ("base_ref_changed", "automatic_base_change_succeeded")), default="")
 
     def branch_activity(self, repo: str, branch: str) -> list[dict]:
         """Every push to a branch, newest first, with who made it (`actor`) and its new tip (`after`)."""

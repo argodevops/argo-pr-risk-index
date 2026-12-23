@@ -18,17 +18,25 @@ to, as below.
 - **Only PRs to the default branch can pass.** The result is stored on the commit, which can be in
   PRs to several branches. Set `branches:` in the scoring workflow, as the example does, so that
   it doesn't run on the others.
-- **Approvals from people who pushed to the PR, or wrote a commit in it, don't
-  count**, because they would be approving their own change. This includes pushing with **Update
-  branch**. The comment says why. The token needs
-  `contents: read`, which reading the config already needs. If the pushes can't be read,
-  approvals don't count: re-run the check, unless the PR's fork has been deleted.
-- **Approvals from before the target branch changed don't count.** Change requests still do.
+- **Approvals from people who pushed to the PR, or wrote a commit in it, don't count**, because
+  they would be approving their own change. This includes pushing with **Update branch**. The
+  comment says why. The token needs `contents: read`, which reading the config already needs. If
+  the pushes can't be read, approvals don't count: re-run the check, unless the PR's fork has
+  been deleted.
+- **Approvals and Copilot reviews from before the target branch changed don't count**, so ask for
+  them again. In a stack, this happens when the PR below is merged and its branch deleted. Change
+  requests still count.
+- **A run fails if the PR's history meets the default branch's in more than one place**, as
+  GitHub's list of changes can then be incomplete. Merge the default branch into the PR.
+- **A merged PR isn't scored again**, so its comment and label stay as they were.
 - **Very large PRs:** a PR that changes 300 files or more gets the top tier, as GitHub doesn't
   list them all.
 - **Auto-merge** is only switched on for the commit that was scored.
 - **Fix:** a review that arrives just before a push no longer cancels the new commit's run.
-- **Fix:** reads that fail on GitHub's side or the network are tried again.
+- **Fix:** reads that fail on GitHub's side or the network are tried again. If a reviewer's permission still
+  can't be read, the run fails.
+- **Fix:** a review re-runs the check for its own PR, even if another PR has the same commit.
+- **Fix:** only a bot can be the AI reviewer.
 - **Fix:** path patterns match file names that contain a line break, and such a name can't change
   the layout of the comment.
 

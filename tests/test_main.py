@@ -8,8 +8,12 @@ from pr_risk.main import run
 from pr_risk.report import MARKER
 
 
-def commit(sha, author, committer=None):
-    return {"sha": sha, "author": {"login": author}, "committer": {"login": committer or author}}
+def scoring_run(run_id, status="completed", branch="topic", repo="o/r"):
+    return {"id": run_id, "status": status, "head_branch": branch, "head_repository": {"full_name": repo}}
+
+
+def commit(sha, author, committer=None, parents=("fork-point",)):
+    return {"sha": sha, "parents": [{"sha": p} for p in parents], "author": {"login": author}, "committer": {"login": committer or author}}
 
 
 def push(after, actor, at="2025-12-01T00:00:00Z"):   # before the PR was opened, unless a test says otherwise
@@ -20,7 +24,8 @@ class FakeGitHub:
     def __init__(self, config=None, files=None, reviews=None, threads=None, labels=(), auto_merge=None,
                  threads_error=False, permissions=None, recent=None, pr_files=None, login="merge-app[bot]",
                  runs=None, configs=None, review_batches=None, required_approvals=0, pulls=None,
-                 commits=None, activity=None, commit_count=None, retargeted=""):
+                 commits=None, activity=None, commit_count=None, retargeted="",
+                 all_commits=None, merged=False, not_shared=()):
         self.config = config
         self._files = files or [{"filename": "README.md", "additions": 3, "deletions": 0}]
         self._reviews = reviews or []
@@ -51,14 +56,22 @@ class FakeGitHub:
         self._activity = activity if activity is not None else [push("head", "alice")]
         self.commit_count = commit_count
         self.activity_calls = []
+        self.all_commits = all_commits      # what compared_commits() lists
+        self.merged = merged                # or successive answers
+        self.not_shared = not_shared        # commits that aren't in the merge base's history
 
     def branch_sha(self, branch):
         return f"tip-of-{branch}"
 
     def compare(self, base_sha, head_sha):
+        if base_sha == "fork-point":
+            return {"status": "diverged" if head_sha in self.not_shared else "behind"}
         self.compared.append((base_sha, head_sha))
-        return {"files": self._files, "commits": self._commits,
+        return {"files": self._files, "commits": self._commits, "merge_base_commit": {"sha": "fork-point"},
                 "total_commits": len(self._commits) if self.commit_count is None else self.commit_count}
+
+    def compared_commits(self, base_sha, head_sha):
+        return self.all_commits
 
     def retargeted_at(self, number):
         return self.retargeted
@@ -71,7 +84,8 @@ class FakeGitHub:
 
     def pull(self, number):
         head, base = self.pulls.pop(0) if len(self.pulls) > 1 else self.pulls[0]
-        return {"number": number, "node_id": "PR_1", "user": {"login": "alice"}, "draft": False,
+        merged = self.merged.pop(0) if isinstance(self.merged, list) else self.merged
+        return {"number": number, "node_id": "PR_1", "merged": merged, "user": {"login": "alice"}, "draft": False,
                 "head": {"sha": head, "ref": "topic", "repo": {"full_name": "o/r"}},
                 "base": {"sha": "base", "ref": base},
                 "created_at": "2025-12-15T00:00:00Z", "auto_merge": self.auto_merge,
@@ -247,15 +261,16 @@ def approval(login):
             "submitted_at": "2026-01-01T00:00:00Z", "commit_id": "head"}
 
 
-def test_approvals_need_write_permission(env, capsys):
+def test_approvals_need_write_permission(env):
     cfg = "version: 1\nmode: enforce\n"
     reviews = [approval("bob")]
     assert run(env, FakeGitHub(config=cfg, files=MEDIUM, reviews=reviews, permissions={"bob": "read"}), None) == 1
     assert run(env, FakeGitHub(config=cfg, files=MEDIUM, reviews=reviews, permissions={"bob": "write"}), None) == 0
     broken = FakeGitHub(config=cfg, files=MEDIUM, reviews=reviews,
                         permissions={"bob": GitHubError(500, "boom")})
-    assert run(env, broken, None) == 1
-    assert "Could not read bob's permission" in capsys.readouterr().out
+    with pytest.raises(GitHubError):   # they may have asked for changes, so don't just leave them out
+        run(env, broken, None)
+    assert broken.comments == []
 
 
 # ---------------------------------------------------------------- auto-merge switched off
@@ -310,13 +325,14 @@ def test_recent_window_can_be_switched_off(env):
 @pytest.fixture
 def review_env(env, tmp_path):
     event = tmp_path / "review.json"
-    event.write_text(json.dumps({"pull_request": {"number": 7, "head": {"sha": "abc1234def"}}}))
+    event.write_text(json.dumps({"pull_request": {"number": 7, "head": {"sha": "abc1234def", "ref": "topic",
+                                                                         "repo": {"full_name": "o/r"}}}}))
     return {**env, "GITHUB_EVENT_PATH": str(event), "PR_RISK_RESCORE": "true",
             "PR_RISK_WORKFLOW_PATH": ".github/workflows/pr-risk.yml"}
 
 
 def test_rescore_reruns_the_trusted_run(review_env):
-    gh = FakeGitHub(runs=[[{"id": 42, "status": "completed"}, {"id": 41, "status": "completed"}]],
+    gh = FakeGitHub(runs=[[scoring_run(42, "completed"), scoring_run(41, "completed")]],
                     pulls=[("abc1234def", "main")])
     assert run(review_env, gh, None) == 0
     assert gh.searches == [("pr-risk.yml", "abc1234def", "pull_request_target")]
@@ -325,7 +341,7 @@ def test_rescore_reruns_the_trusted_run(review_env):
 
 
 def test_rescore_waits_for_a_running_run(review_env):
-    gh = FakeGitHub(runs=[[{"id": 42, "status": "in_progress"}], [{"id": 42, "status": "completed"}]],
+    gh = FakeGitHub(runs=[[scoring_run(42, "in_progress")], [scoring_run(42, "completed")]],
                     pulls=[("abc1234def", "main")])
     waits = []
     assert run(review_env, gh, None, sleep=waits.append) == 0
@@ -338,7 +354,7 @@ def test_rescore_without_a_trusted_run_warns(review_env, capsys):
 
 
 def test_rescore_error_fails(review_env, capsys):
-    gh = FakeGitHub(runs=[[{"id": 42, "status": "completed"}]], pulls=[("abc1234def", "main")])
+    gh = FakeGitHub(runs=[[scoring_run(42, "completed")]], pulls=[("abc1234def", "main")])
     def boom(run_id):
         raise GitHubError(403, "Resource not accessible by integration")
     gh.rerun = boom
@@ -511,7 +527,8 @@ def approved(**kwargs):
     {"activity": [push("head", "bob")]},                                       # pushed, naming someone else as author
     {"activity": [push("head", "alice"), push("c1", "bob")],
      "commits": [commit("c1", "alice"), commit("head", "alice")]},             # pushed an earlier commit
-    {"activity": [push("head", "alice"), push("unlisted", "bob")], "commit_count": 251},   # too many to list
+    {"activity": [push("head", "alice"), push("c1", "bob")], "commit_count": 2,
+     "all_commits": [commit("c1", "alice"), commit("head", "alice")]},         # more commits than compare lists
     {"activity": [push("head", "alice"), push("rebased-away", "bob", at="2025-12-20T00:00:00Z")]},
 ])
 def test_an_approval_from_someone_who_pushed_does_not_count(env, kwargs):
@@ -521,9 +538,13 @@ def test_an_approval_from_someone_who_pushed_does_not_count(env, kwargs):
     assert gh.activity_calls == [("o/r", "topic")]
 
 
-@pytest.mark.parametrize("commits", [[commit("head", "bob")], [commit("head", "alice", "bob")]])
-def test_an_approval_from_someone_who_wrote_a_commit_does_not_count(env, commits):
-    gh = approved(commits=commits)
+@pytest.mark.parametrize("kwargs", [
+    {"commits": [commit("head", "bob")]},
+    {"commits": [commit("head", "alice", "bob")]},
+    {"commit_count": 2, "all_commits": [commit("c1", "bob"), commit("head", "alice")]},
+])
+def test_an_approval_from_someone_who_wrote_a_commit_does_not_count(env, kwargs):
+    gh = approved(**kwargs)
     assert run(env, gh, None) == 1
     assert "@bob's approval doesn't count: they wrote a commit in this PR" in gh.comments[0]
 
@@ -555,7 +576,7 @@ def test_a_late_answer_at_the_end_does_not_fail_the_run(env):
 
 
 def test_rescore_leaves_the_new_commits_run_alone(review_env, capsys):
-    gh = FakeGitHub(runs=[[{"id": 42, "status": "completed"}]], pulls=[("newer", "main")])
+    gh = FakeGitHub(runs=[[scoring_run(42, "completed")]], pulls=[("newer", "main")])
     assert run(review_env, gh, None) == 0
     assert gh.reruns == []
     assert "moved on from abc1234" in capsys.readouterr().out
@@ -649,3 +670,61 @@ def test_too_many_files_to_list_need_the_top_tier(env, count, tier):
     assert ("too many files for GitHub to list" in gh.comments[0]) is (tier == "high")
     assert "How to lower this score" not in gh.comments[0]
     assert bool(merge.auto_merge_calls) is (tier == "none")
+
+
+@pytest.mark.parametrize("merged", [True, [False, True]])   # before the run, and during it
+def test_a_merged_pr_is_not_scored_again(env, merged, capsys):
+    gh, merge = FakeGitHub(config=ENFORCE, merged=merged), FakeGitHub()
+    assert run(env, gh, merge, sleep=lambda s: None) == 1
+    assert gh.comments == gh.label_calls == merge.auto_merge_calls == []
+    assert "has been merged" in capsys.readouterr().out
+
+
+def test_rescore_leaves_a_merged_pr_alone(review_env):
+    gh = FakeGitHub(runs=[[scoring_run(42)]], pulls=[("abc1234def", "main")], merged=True)
+    assert run(review_env, gh, None) == 0
+    assert gh.reruns == []
+
+
+@pytest.mark.parametrize("other", [{"branch": "another"}, {"repo": "someone/fork"}])
+def test_rescore_reruns_this_prs_run(review_env, other):
+    gh = FakeGitHub(runs=[[scoring_run(99, **other), scoring_run(42)]], pulls=[("abc1234def", "main")])
+    assert run(review_env, gh, None) == 0
+    assert gh.reruns == [42]
+
+
+@pytest.mark.parametrize("not_shared,rc", [((), 0), (("older-main",), 1)])
+def test_fails_when_the_diff_may_be_incomplete(env, not_shared, rc, capsys):
+    gh = FakeGitHub(not_shared=not_shared, commits=[commit("c1", "alice"),
+                                                   commit("head", "alice", parents=("c1", "older-main"))])
+    assert run(env, gh, None) == rc
+    assert bool(gh.comments) is not bool(rc)
+    assert ("Merge main into the PR's branch" in capsys.readouterr().out) is bool(rc)
+
+
+def test_a_change_request_survives_a_comment_and_a_change_of_target(env):
+    carol = [{**approval("carol"), "state": state, "submitted_at": f"2026-01-0{day}T00:00:00Z"}
+             for day, state in ((1, "CHANGES_REQUESTED"), (2, "COMMENTED"))]
+    gh = FakeGitHub(config=ENFORCE, files=MEDIUM, retargeted="2026-01-03T00:00:00Z",
+                    reviews=carol + [{**approval("bob"), "submitted_at": "2026-01-04T00:00:00Z"}],
+                    permissions={"bob": "write", "carol": "write"})
+    assert run(env, gh, None) == 1
+    assert "**Changes requested** by @carol" in gh.comments[0]
+
+
+def test_says_why_reviews_stopped_counting_after_a_change_of_target(env):
+    retargeted = "2026-01-02T00:00:00Z"
+    gh = approved(retargeted=retargeted)
+    run(env, gh, None)
+    assert "@bob's approval doesn't count: it was given before the target branch changed" in gh.comments[0]
+    waits = []
+    gh = FakeGitHub(config=ENFORCE + "ai_review: {wait_minutes: 5}\n", files=LOW, reviews=[COPILOT_HEAD],
+                    retargeted=retargeted)
+    run(env, gh, None, sleep=waits.append)
+    assert waits == []
+    assert "request its review again" in gh.comments[0]
+
+
+def test_only_a_bot_can_be_the_ai_reviewer(env):
+    person = {**COPILOT_HEAD, "user": {**COPILOT_HEAD["user"], "type": "User"}}
+    assert run(env, FakeGitHub(config=ENFORCE, files=LOW, reviews=[person]), None) == 1

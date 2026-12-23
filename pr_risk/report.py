@@ -57,6 +57,8 @@ def _ai_detail(r: Result) -> str:
         return f"reviewed the latest commit, {_plural(r.ai_open_threads, 'open comment')} to resolve"
     if r.ai_reviewed:
         return "reviewed the latest commit, no open comments"
+    if r.ai_outdated:
+        return "reviewed before the target branch changed: request its review again, then re-run this check"
     if r.ai_reviewer:
         return "reviewed an earlier commit; waiting for it to review the latest"
     return "waiting for it"

@@ -263,3 +263,50 @@ def test_retries_reads_that_fail_on_the_way(monkeypatch, method, error, tries):
     with pytest.raises(GitHubError):
         GitHub("t", "o/r").rest(method, "x")
     assert len(calls) == tries
+
+
+@pytest.mark.parametrize("query,tries", [("\n  query { x }", 3), ("mutation { x }", 1)])
+def test_retries_graphql_queries_but_not_mutations(monkeypatch, query, tries):
+    calls = []
+
+    def once(self, *args):
+        calls.append(args)
+        raise GitHubError(502, "bad gateway")
+    monkeypatch.setattr(GitHub, "_send_once", once)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    with pytest.raises(GitHubError):
+        GitHub("t", "o/r").graphql(query, {})
+    assert len(calls) == tries
+
+
+def test_an_answer_that_is_not_json_is_a_github_error(monkeypatch):
+    class Response(io.BytesIO):
+        headers = {}
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout: Response(b"<html>"))
+    with pytest.raises(GitHubError, match="no usable answer"):
+        GitHub("t", "o/r").rest("POST", "x")
+
+
+@pytest.mark.parametrize("status,message,temporary", [
+    (0, "timed out", True), (502, "", True), (429, "", True), (403, "API rate limit exceeded", True),
+    (403, "Resource not accessible", False), (404, "", False)])
+def test_knows_which_errors_are_worth_another_try(status, message, temporary):
+    assert GitHubError(status, message).temporary is temporary
+
+
+@pytest.mark.parametrize("event", ["base_ref_changed", "automatic_base_change_succeeded"])
+def test_finds_when_the_target_branch_changed(monkeypatch, event):
+    events = [{"event": event, "created_at": "2026-01-02T00:00:00Z"},
+              {"event": "labeled", "created_at": "2026-01-03T00:00:00Z"}]
+    monkeypatch.setattr(GitHub, "paged", lambda self, path: events)
+    assert GitHub("t", "o/r").retargeted_at(7) == "2026-01-02T00:00:00Z"
+
+
+def test_lists_every_compared_commit(monkeypatch):
+    pages = [{"commits": [{"sha": "a"}, {"sha": "b"}], "total_commits": 3},
+             {"commits": [{"sha": "c"}], "total_commits": 3}]
+    monkeypatch.setattr(GitHub, "rest", lambda self, method, path: pages.pop(0))
+    assert [c["sha"] for c in GitHub("t", "o/r").compared_commits("x", "y")] == ["a", "b", "c"]
+    pages = [{"commits": [], "total_commits": 3}]
+    with pytest.raises(GitHubError, match="only 0 of 3"):
+        GitHub("t", "o/r").compared_commits("x", "y")
