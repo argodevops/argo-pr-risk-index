@@ -7,6 +7,7 @@ name: PR Risk Index
 
 on:
   pull_request_target:
+    branches: [main]   # your default branch: the config is read from the branch a PR targets
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
