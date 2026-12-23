@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +24,10 @@ class GitHub:
 
     # -------------------------------------------------------------- transport
     def _request(self, method: str, url: str, body: dict | None = None):
+        return self._send(method, url, body)[0]
+
+    def _send(self, method: str, url: str, body: dict | None = None) -> tuple:
+        """The decoded response and its Link header."""
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method, headers={
             "Authorization": f"Bearer {self.token}",
@@ -34,7 +39,7 @@ class GitHub:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 raw = resp.read()
-                return json.loads(raw) if raw else None
+                return (json.loads(raw) if raw else None), resp.headers.get("Link") or ""
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:500]
             raise GitHubError(exc.code, detail) from exc
@@ -67,6 +72,21 @@ class GitHub:
 
     def reviews(self, number: int) -> list[dict]:
         return self.paged(f"repos/{self.repo}/pulls/{number}/reviews")
+
+    def commits(self, number: int) -> list[dict]:
+        """The PR's commits. GitHub lists at most 250."""
+        return self.paged(f"repos/{self.repo}/pulls/{number}/commits")
+
+    def branch_activity(self, repo: str, branch: str) -> list[dict]:
+        """Every push to a branch, newest first, with who made it (`actor`) and its new tip (`after`)."""
+        ref = urllib.parse.quote(f"refs/heads/{branch}", safe="")
+        url, out = f"{self.api}/repos/{repo}/activity?ref={ref}&per_page=100", []
+        while url:   # this endpoint pages by cursor, not by page number
+            batch, link = self._send("GET", url)
+            out.extend(batch or [])
+            following = re.search(r'<([^>]+)>;\s*rel="next"', link)
+            url = following.group(1) if following else None
+        return out
 
     def file_text(self, path: str, ref: str) -> str | None:
         try:

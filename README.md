@@ -27,8 +27,12 @@ The score picks a tier:
 
 - **Minimum tiers:** `critical_files.min_tier` keeps chosen paths in a tier whatever their score,
   e.g. `"src/auth/**": high`.
-- **Approvals:** only people with write access count. The author, bots and Copilot never do,
-  and an outstanding "Request changes" blocks.
+- **Approvals:** only people with write access count. The author, bots, Copilot and anyone who
+  pushed to the PR (including with **Update branch**) never do, and an outstanding "Request
+  changes" blocks.
+- **One run, one commit:** a run fails if the PR's latest commit or target branch has changed
+  since it was started. Use the newest run of the check.
+- **Very large PRs:** if GitHub doesn't list every changed file, the PR gets the top tier.
 - **The PR can't loosen its own rules:** the config is read from the base branch, and a PR
   changing the config or the workflow scores as critical.
 - **Copilot only affects `validation`.** It never sets the score, so its approval can't make a

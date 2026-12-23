@@ -212,3 +212,15 @@ def test_signal_reasons_read_naturally():
     cfg = ENFORCE + "signals:\n  surface_area: {areas: [src]}\n"
     body, _ = comment(cfg, [f("TASKS.md", 1)])
     assert "| 1 file |" in body and "0 areas" not in body
+
+
+def test_branch_activity_follows_the_cursor():
+    gh, urls = GitHub("t", "o/r"), []
+    pages = {None: ([{"after": "b"}], '<https://api.github.com/next?after=x>; rel="next"'), "x": ([{"after": "a"}], "")}
+
+    def send(method, url, body=None):
+        urls.append(url)
+        return pages["x" if "after=x" in url else None]
+    gh._send = send
+    assert [a["after"] for a in gh.branch_activity("fork/r", "feat/a&b")] == ["b", "a"]
+    assert urls[0] == "https://api.github.com/repos/fork/r/activity?ref=refs%2Fheads%2Ffeat%2Fa%26b&per_page=100"

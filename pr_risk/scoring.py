@@ -34,7 +34,7 @@ def glob_regex(pattern: str) -> re.Pattern:
         else:
             out += re.escape(pattern[i])
             i += 1
-    return re.compile(f"^{out}$")
+    return re.compile(out + r"\Z", re.DOTALL)   # a file name can contain any character, even a newline
 
 
 def matches(path: str, patterns) -> bool:
@@ -100,6 +100,8 @@ class Result:
     mode: str
     forced_review: bool
     raised_by: list[str] = field(default_factory=list)   # files whose min_tier raised the tier
+    unlisted_files: int = 0              # changed files GitHub did not list, so they could not be scored
+    uncounted: dict[str, str] = field(default_factory=dict)   # approver -> why the approval does not count
     ai_threads_unknown: bool = False
     ai_held_back: bool = False        # the AI reviewed the latest commit but didn't approve (require_approval)
     github_approvals_required: int = 0   # approvals the branch's rulesets require, Copilot's counting
@@ -470,7 +472,8 @@ def score_signals(cfg: dict, files: list[dict], ai_reviewed: bool, ai_open: int,
 
 def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], threads: list[dict] | None,
              protected_paths: list[str] | None = None, permissions: dict[str, str] | None = None,
-             recent: Recent | None = None, github_approvals_required: int = 0) -> Result:
+             recent: Recent | None = None, github_approvals_required: int = 0,
+             unlisted_files: int = 0, uncounted: dict[str, str] | None = None) -> Result:
     """Score and judge a PR.
 
     threads: the PR's review threads, or None when they couldn't be read.
@@ -478,18 +481,25 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
     recent: the author's recently auto-merged PRs, counted towards size.
     github_approvals_required: approvals the base branch's rulesets require. GitHub enforces
     these itself; they're reported, and don't change whether this check passes.
+    unlisted_files: changed files GitHub didn't list. Nobody knows what they are, so the PR gets
+    the top tier.
+    uncounted: people whose approval doesn't count, and why. Their change requests still block.
     """
     ai_reviewed, ai_reviewer, ai_open, ai_held_back = ai_review_state(cfg, pr, reviews, threads)
     signals, score = score_signals(cfg, files, ai_reviewed, ai_open, protected_paths, recent=recent)
 
     tier, raised_by = tier_for(cfg, files, score)
+    if unlisted_files:
+        tier, raised_by = cfg["tiers"][-1], []
     labels = {l.get("name") for l in pr.get("labels") or []}
     force_label = cfg["overrides"].get("force_review_label")
     forced = bool(force_label and force_label in labels and tier["approvals"] == 0)
     if forced:
         tier = next((t for t in cfg["tiers"] if t["approvals"] > 0), cfg["tiers"][-1])
 
-    approvers, blocking = human_reviews(cfg, pr, reviews, permissions or {})
+    approved, blocking = human_reviews(cfg, pr, reviews, permissions or {})
+    uncounted = {a: why for a, why in (uncounted or {}).items() if a in approved}
+    approvers = [a for a in approved if a not in uncounted]
     needed = tier["approvals"]
     cap = cfg["approvals"].get("max_required")
     if cap is not None:
@@ -497,7 +507,8 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
 
     blockers = []
     if len(approvers) < needed:
-        blockers.append(f"needs {needed - len(approvers)} more approval(s) ({len(approvers)} of {needed})")
+        blockers.append(f"needs {needed - len(approvers)} more approval(s) ({len(approvers)} of {needed})"
+                        + "".join(f"; {a}'s doesn't count: {why}" for a, why in uncounted.items()))
     if blocking:
         blockers.append("changes requested by " + ", ".join(blocking))
     ai_requirement = bool(tier.get("require_ai_review"))
@@ -531,10 +542,11 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
                   mode=cfg["mode"], forced_review=forced, raised_by=raised_by,
                   ai_threads_unknown=threads is None, ai_held_back=ai_held_back,
                   github_approvals_required=github_approvals_required,
-                  github_approvals=len(approvers) + (1 if ai_approved(cfg, reviews) else 0),
+                  github_approvals=len(approved) + (1 if ai_approved(cfg, reviews) else 0),
                   ai_approved=ai_approved(cfg, reviews),
-                  tips=lower_score_tips(cfg, files, ai_reviewed, ai_open, protected_paths or [], score,
-                                        recent=recent))
+                  unlisted_files=unlisted_files, uncounted=uncounted,
+                  tips=[] if unlisted_files else lower_score_tips(
+                      cfg, files, ai_reviewed, ai_open, protected_paths or [], score, recent=recent))
 
 
 # ---------------------------------------------------------------- tips

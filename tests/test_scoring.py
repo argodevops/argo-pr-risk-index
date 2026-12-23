@@ -51,6 +51,9 @@ def enforce(extra=""):
     ("**/test_*.py", "python_app/tests/test_x.py", True),
     ("a?.txt", "ab.txt", True),
     ("a?.txt", "a/.txt", False),
+    ("**", "src/a\nb.py", True),
+    ("src/**/*.py", "src/a\nb.py", True),
+    ("*.md", "a.md\n", False),
 ])
 def test_glob(pattern, path, ok):
     assert bool(glob_regex(pattern).match(path)) is ok

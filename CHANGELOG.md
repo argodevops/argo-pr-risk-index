@@ -3,6 +3,19 @@
 Versions follow [semantic versioning](https://semver.org). Repos pin `@v1` and get every 1.x
 release. See [Releasing](README.md#releasing) for what counts as major, minor and patch.
 
+## 1.4.0
+
+- **A result only counts for what was scored:** a run fails, in advisory mode too, if the PR's
+  latest commit or target branch is no longer the one it was started for. Use the newest run of
+  the check. If the target branch changed and there is no newer run, push a commit or change a
+  label, or add `edited` to the scoring workflow's `types` as in the example.
+- **Approvals from people who pushed to the PR don't count**, including with **Update branch**,
+  because they would be approving their own change. The comment says so. The token needs
+  `contents: read`, which reading the config already needs. If the pushes can't be read,
+  approvals don't count.
+- **Every changed file is considered:** a PR with more files than GitHub lists gets the top tier.
+- **Fix:** path patterns match file names that contain a line break.
+
 ## 1.3.1
 
 - **Fix:** the config is read from the tip of the PR's base branch, not the PR's recorded base
