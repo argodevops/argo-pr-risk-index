@@ -74,6 +74,7 @@ def checklist(r: Result) -> list[tuple[str, str, str]]:
         rows.append(("✅" if clean or r.approvers else "⏳", "AI review of the latest commit (or 1 approval)", detail))
     if needed:
         detail = f"{have} of {needed}" + (f": {_names(r.approvers)}" if r.approvers else "")
+        detail += "".join(f". @{a}'s doesn't count: {why}" for a, why in r.uncounted.items())
         rows.append(("✅" if have >= needed else "⏳",
                      "Human approval" if needed == 1 else f"{needed} human approvals", detail))
     elif not r.ai_requirement:
@@ -146,6 +147,9 @@ def render(r: Result, cfg: dict, config_source: str) -> str:
     lines = [MARKER, f"### {emoji} Risk: {tier} · {whole(r.score)}/100"]
     if r.forced_review:
         lines.append(f"Raised to {tier} by the `{cfg['overrides'].get('force_review_label')}` label.")
+    elif r.unlisted_files:
+        lines.append(f"Raised to {tier} because GitHub didn't list {_plural(r.unlisted_files, 'changed file')}, "
+                     "so the score is incomplete. Split this PR to score all of it.")
     elif r.raised_by:
         shown = ", ".join(f"`{n}`" for n in r.raised_by[:3]) + (f" +{len(r.raised_by) - 3} more"
                                                                 if len(r.raised_by) > 3 else "")
@@ -197,6 +201,8 @@ def to_json(r: Result) -> dict:
         "ai_open_threads": r.ai_open_threads,
         "blockers": r.blockers,
         "raised_by": r.raised_by,
+        "unlisted_files": r.unlisted_files,
+        "uncounted": r.uncounted,
         "ai_held_back": r.ai_held_back,
         "github_approvals_required": r.github_approvals_required,
         "github_approvals": r.github_approvals,
