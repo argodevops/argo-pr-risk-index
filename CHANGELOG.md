@@ -13,14 +13,17 @@ release. See [Releasing](README.md#releasing) for what counts as major, minor an
 - **Only PRs to the default branch can pass.** The result is stored on the commit, which can be in
   PRs to several branches. Set `branches:` in the scoring workflow, as the example does, so that
   it doesn't run on the others.
-- **Approvals from people who pushed to the PR don't count**, including with **Update branch**,
-  because they would be approving their own change. The comment says so. The token needs
+- **Approvals from people who pushed to the PR, or wrote a commit in it, don't
+  count**, because they would be approving their own change. This includes pushing with **Update
+  branch**. The comment says why. The token needs
   `contents: read`, which reading the config already needs. If the pushes can't be read,
-  approvals don't count.
+  approvals don't count: re-run the check, unless the PR's fork has been deleted.
 - **Approvals from before the target branch changed don't count.** Change requests still do.
 - **Very large PRs:** a PR that changes 300 files or more gets the top tier, as GitHub doesn't
   list them all.
 - **Auto-merge** is only switched on for the commit that was scored.
+- **Fix:** a review that arrives just before a push no longer cancels the new commit's run.
+- **Fix:** reads that fail on GitHub's side or the network are tried again.
 - **Fix:** path patterns match file names that contain a line break, and such a name can't change
   the layout of the comment.
 

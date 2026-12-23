@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+RETRY_AFTER_SECONDS = (1, 3)   # a read that fails on GitHub's side or the network is tried again
 
 
 class GitHubError(RuntimeError):
@@ -27,7 +32,17 @@ class GitHub:
         return self._send(method, url, body)[0]
 
     def _send(self, method: str, url: str, body: dict | None = None) -> tuple:
-        """The decoded response and its Link header."""
+        """The decoded response and its Link header. Reads are retried; writes might have worked, so aren't."""
+        for wait in RETRY_AFTER_SECONDS if method == "GET" else ():
+            try:
+                return self._send_once(method, url, body)
+            except GitHubError as exc:
+                if exc.status and exc.status < 500:
+                    raise
+                time.sleep(wait)
+        return self._send_once(method, url, body)
+
+    def _send_once(self, method: str, url: str, body: dict | None) -> tuple:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method, headers={
             "Authorization": f"Bearer {self.token}",
@@ -43,6 +58,8 @@ class GitHub:
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:500]
             raise GitHubError(exc.code, detail) from exc
+        except (OSError, http.client.HTTPException) as exc:   # no answer: timed out, dropped or cut short
+            raise GitHubError(0, f"no answer: {exc}") from exc
 
     def rest(self, method: str, path: str, body: dict | None = None):
         return self._request(method, f"{self.api}/{path.lstrip('/')}", body)

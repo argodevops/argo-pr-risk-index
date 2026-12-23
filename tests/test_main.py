@@ -316,7 +316,8 @@ def review_env(env, tmp_path):
 
 
 def test_rescore_reruns_the_trusted_run(review_env):
-    gh = FakeGitHub(runs=[[{"id": 42, "status": "completed"}, {"id": 41, "status": "completed"}]])
+    gh = FakeGitHub(runs=[[{"id": 42, "status": "completed"}, {"id": 41, "status": "completed"}]],
+                    pulls=[("abc1234def", "main")])
     assert run(review_env, gh, None) == 0
     assert gh.searches == [("pr-risk.yml", "abc1234def", "pull_request_target")]
     assert gh.reruns == [42]
@@ -324,7 +325,8 @@ def test_rescore_reruns_the_trusted_run(review_env):
 
 
 def test_rescore_waits_for_a_running_run(review_env):
-    gh = FakeGitHub(runs=[[{"id": 42, "status": "in_progress"}], [{"id": 42, "status": "completed"}]])
+    gh = FakeGitHub(runs=[[{"id": 42, "status": "in_progress"}], [{"id": 42, "status": "completed"}]],
+                    pulls=[("abc1234def", "main")])
     waits = []
     assert run(review_env, gh, None, sleep=waits.append) == 0
     assert gh.reruns == [42] and len(waits) == 1
@@ -336,7 +338,7 @@ def test_rescore_without_a_trusted_run_warns(review_env, capsys):
 
 
 def test_rescore_error_fails(review_env, capsys):
-    gh = FakeGitHub(runs=[[{"id": 42, "status": "completed"}]])
+    gh = FakeGitHub(runs=[[{"id": 42, "status": "completed"}]], pulls=[("abc1234def", "main")])
     def boom(run_id):
         raise GitHubError(403, "Resource not accessible by integration")
     gh.rerun = boom
@@ -497,7 +499,7 @@ def test_waits_for_github_to_show_a_push(env):
 @pytest.mark.parametrize("live", [("newer", "main"), ("head", "loose")])
 def test_fails_when_the_pr_changes_during_the_run(env, live):
     gh, merge = FakeGitHub(config=ENFORCE, pulls=[("head", "main"), live]), FakeGitHub()
-    assert run(env, gh, merge) == 1
+    assert run(env, gh, merge, sleep=lambda s: None) == 1
     assert gh.comments == gh.label_calls == merge.auto_merge_calls == []
 
 
@@ -509,8 +511,6 @@ def approved(**kwargs):
     {"activity": [push("head", "bob")]},                                       # pushed, naming someone else as author
     {"activity": [push("head", "alice"), push("c1", "bob")],
      "commits": [commit("c1", "alice"), commit("head", "alice")]},             # pushed an earlier commit
-    {"commits": [commit("head", "bob")]},                                      # wrote it, someone else pushed
-    {"commits": [commit("head", "alice", "bob")]},
     {"activity": [push("head", "alice"), push("unlisted", "bob")], "commit_count": 251},   # too many to list
     {"activity": [push("head", "alice"), push("rebased-away", "bob", at="2025-12-20T00:00:00Z")]},
 ])
@@ -519,6 +519,46 @@ def test_an_approval_from_someone_who_pushed_does_not_count(env, kwargs):
     assert run(env, gh, None) == 1
     assert "@bob's approval doesn't count: they pushed to this PR" in gh.comments[0]
     assert gh.activity_calls == [("o/r", "topic")]
+
+
+@pytest.mark.parametrize("commits", [[commit("head", "bob")], [commit("head", "alice", "bob")]])
+def test_an_approval_from_someone_who_wrote_a_commit_does_not_count(env, commits):
+    gh = approved(commits=commits)
+    assert run(env, gh, None) == 1
+    assert "@bob's approval doesn't count: they wrote a commit in this PR" in gh.comments[0]
+
+
+def test_an_approval_from_a_pusher_during_the_wait_does_not_count(env):
+    gh = FakeGitHub(config=ENFORCE + "ai_review: {wait_minutes: 1}\n", files=LOW, permissions={"bob": "write"},
+                    review_batches=[[], [approval("bob")]], activity=[push("head", "bob")])
+    assert run(env, gh, None, sleep=lambda s: None) == 1
+    assert "they pushed to this PR" in gh.comments[0]
+
+
+def test_approvals_do_not_count_when_the_fork_was_deleted(env):
+    gh = approved()
+    real = gh.pull
+    gh.pull = lambda n: {**real(n), "head": {"sha": "head", "ref": "topic", "repo": None}}
+    assert run(env, gh, None) == 1
+    assert "couldn't check who pushed" in gh.comments[0]
+
+
+def test_an_uncounted_approval_still_meets_githubs_own_rule(env):
+    gh = approved(activity=[push("head", "bob")], required_approvals=2)
+    run(env, gh, None)
+    assert "1 of 2" in gh.comments[0]
+
+
+def test_a_late_answer_at_the_end_does_not_fail_the_run(env):
+    gh = FakeGitHub(pulls=[("head", "main"), ("older", "main"), ("head", "main")])
+    assert run(env, gh, None, sleep=lambda s: None) == 0
+
+
+def test_rescore_leaves_the_new_commits_run_alone(review_env, capsys):
+    gh = FakeGitHub(runs=[[{"id": 42, "status": "completed"}]], pulls=[("newer", "main")])
+    assert run(review_env, gh, None) == 0
+    assert gh.reruns == []
+    assert "moved on from abc1234" in capsys.readouterr().out
 
 
 def test_a_push_from_before_the_pr_does_not_matter(env):
@@ -589,6 +629,14 @@ def test_change_requests_from_before_a_change_of_target_still_block(env):
                     permissions={"bob": "write"}, retargeted="2026-01-02T00:00:00Z")
     assert run(env, gh, None) == 1
     assert "Changes requested" in gh.comments[0]
+
+
+def test_does_not_wait_for_the_ai_review_when_files_are_not_listed(env):
+    cfg = ENFORCE + "ai_review: {wait_minutes: 1}\nsignals:\n  surface_area: {weight: 0}\n"
+    files = [{"filename": f"docs/{i}.md", "additions": 1, "deletions": 0} for i in range(300)]
+    waits = []
+    run(env, FakeGitHub(config=cfg, files=files), None, sleep=waits.append)
+    assert waits == []
 
 
 @pytest.mark.parametrize("count,tier", [(299, "none"), (300, "high")])

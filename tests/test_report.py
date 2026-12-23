@@ -1,3 +1,6 @@
+import io
+import urllib.error
+
 import pytest
 
 from pr_risk.config import load_config
@@ -238,3 +241,25 @@ def test_a_file_name_cannot_write_its_own_comment():
     body, _ = comment(ENFORCE + "signals: {critical_files: {paths: {'**': 100}, min_tier: {'**': high}}}\n", [f(name)])
     assert "\n### Risk: low" not in body
     assert "`src/a??### Risk: low ? x??.py`" in body
+
+
+@pytest.mark.parametrize("method,error,tries", [
+    ("GET", urllib.error.URLError("down"), 3),
+    ("GET", TimeoutError("slow"), 3),
+    ("GET", GitHubError(502, "bad gateway"), 3),
+    ("GET", GitHubError(404, "no"), 1),
+    ("POST", urllib.error.URLError("down"), 1),      # it might have worked
+])
+def test_retries_reads_that_fail_on_the_way(monkeypatch, method, error, tries):
+    calls = []
+
+    def urlopen(req, timeout):
+        calls.append(req.full_url)
+        if isinstance(error, GitHubError):
+            raise urllib.error.HTTPError(req.full_url, error.status, "", {}, io.BytesIO(b"x"))
+        raise error
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    with pytest.raises(GitHubError):
+        GitHub("t", "o/r").rest(method, "x")
+    assert len(calls) == tries

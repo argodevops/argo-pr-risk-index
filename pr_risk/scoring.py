@@ -517,7 +517,7 @@ def evaluate(cfg: dict, pr: dict, files: list[dict], reviews: list[dict], thread
         tier = next((t for t in cfg["tiers"] if t["approvals"] > 0), cfg["tiers"][-1])
 
     approved, blocking = human_reviews(cfg, pr, reviews, permissions or {})
-    uncounted = {a: why for a, why in (uncounted or {}).items() if a in approved}
+    uncounted = uncounted or {}
     approvers = [a for a in approved if a not in uncounted]
     needed = tier["approvals"]
     cap = cfg["approvals"].get("max_required")
