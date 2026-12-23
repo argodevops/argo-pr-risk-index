@@ -143,7 +143,7 @@ GitHub API (`github.py`), the config (`config.py`) and the comment (`report.py`)
 
 ## Releasing
 
-Semantic versioning; repos pin `@v1`.
+Semantic versioning; repos pin `@v2`.
 
 - **Major:** repos must change their workflows, inputs or config.
 - **Minor:** new options, or a change that moves PRs between tiers.

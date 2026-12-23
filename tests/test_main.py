@@ -472,7 +472,7 @@ def test_config_is_read_from_the_tip_of_the_base_branch(env):
     assert all(ref == "tip-of-main" for _, ref in gh.config_refs)
 
 
-# ---------------------------------------------------------------- 1.4.0: a result only counts for what was scored
+# ---------------------------------------------------------------- 2.0.0: a result only counts for what was scored
 
 @pytest.mark.parametrize("live,what", [
     (("newer", "main"), "latest commit"),

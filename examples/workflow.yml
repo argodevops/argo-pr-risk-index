@@ -25,6 +25,6 @@ jobs:
   pr-risk:
     runs-on: ubuntu-latest
     steps:
-      - uses: argodevops/argo-pr-risk-index@v1
+      - uses: argodevops/argo-pr-risk-index@v2
         # with:
         #   merge-token: ${{ steps.app-token.outputs.token }}   # only for auto-merge in enforce mode

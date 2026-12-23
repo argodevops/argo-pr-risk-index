@@ -1,9 +1,14 @@
 # Changelog
 
-Versions follow [semantic versioning](https://semver.org). Repos pin `@v1` and get every 1.x
+Versions follow [semantic versioning](https://semver.org). Repos pin `@v2` and get every 2.x
 release. See [Releasing](README.md#releasing) for what counts as major, minor and patch.
 
-## 1.4.0
+## 2.0.0
+
+**To upgrade:** limit the scoring workflow to the default branch with `branches:`, add `edited` to
+its `types`, and change `@v1` to `@v2` in both workflows. The [examples](examples) show all three.
+Pull requests to other branches now fail the check. Expect some approvals that used to count not
+to, as below.
 
 - **A result only counts for what was scored.** The config, files and commits are read from two
   fixed commits: the one the run was started for, and the tip of the default branch. A run fails,

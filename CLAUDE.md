@@ -46,4 +46,4 @@ Two workflows in a consuming repo (`examples/`): the scoring one runs on `pull_r
 ## Constraints
 
 - No third-party actions anywhere (the org only allows argodevops actions): `action.yml` and `.github/workflows/tests.yml` use plain `run` steps with the runner's `python3` and a venv, and the test workflow checks out with raw `git`. Keep it that way.
-- Releases are semver: add a `## X.Y.Z` section to `CHANGELOG.md`, then push tag `vX.Y.Z` on main; `.github/workflows/release.yml` tests it, moves the `vX` major tag and publishes the release. Consumers pin `@v1`. A change that makes repos edit their workflow, inputs or config is a major version (see README "Releasing").
+- Releases are semver: add a `## X.Y.Z` section to `CHANGELOG.md`, then push tag `vX.Y.Z` on main; `.github/workflows/release.yml` tests it, moves the `vX` major tag and publishes the release. Consumers pin `@v2`. A change that makes repos edit their workflow, inputs or config is a major version (see README "Releasing").
