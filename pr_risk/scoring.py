@@ -364,15 +364,19 @@ def ai_review_state(cfg: dict, pr: dict, reviews: list[dict],
     reviewed: an AI reviewer has reviewed the PR's latest commit, so code pushed after its
     review is never treated as reviewed; with `ai_review.require_approval`, its latest review
     of that commit must also be an approval. reviewer: the AI reviewer's login, if it reviewed
-    any commit. held back: it reviewed the latest commit but didn't approve, and approval is
-    required. Unreadable threads (None) never count as a review.
+    any commit. held back: it reviewed the latest commit, but approval is required and it didn't
+    approve, or it has asked for changes, or its review was dismissed. Unreadable threads (None)
+    never count as a review.
     """
     ai = _ai_reviews(cfg, reviews)
     reviewer = (ai[-1].get("user") or {}).get("login") if ai else None
     head = ai_reviews_of_head(cfg, pr, reviews)
     reviewed = bool(head)
-    held_back = (reviewed and bool(cfg["ai_review"].get("require_approval"))
-                 and head[-1].get("state") != "APPROVED")
+    clean = {"APPROVED"} if cfg["ai_review"].get("require_approval") else {"APPROVED", "COMMENTED"}
+    # A request for changes stands until that reviewer approves or it is dismissed, whatever the commit.
+    decisive = {normalise_login(r["user"]["login"]): r["state"] for r in ai
+                if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")}
+    held_back = reviewed and (head[-1].get("state") not in clean or "CHANGES_REQUESTED" in decisive.values())
     if threads is None:
         return False, reviewer, 0, False
     open_threads = sum(1 for t in threads

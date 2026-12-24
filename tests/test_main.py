@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from pr_risk.github import GitHubError
+from pr_risk import main as main_module
 from pr_risk.main import run
 from pr_risk.report import MARKER
 
@@ -25,7 +26,7 @@ class FakeGitHub:
                  threads_error=False, permissions=None, recent=None, pr_files=None, login="merge-app[bot]",
                  runs=None, configs=None, review_batches=None, required_approvals=0, pulls=None,
                  commits=None, activity=None, commit_count=None, retargeted="",
-                 all_commits=None, merged=False, not_shared=()):
+                 all_commits=None, merged=False, not_shared=(), states=None):
         self.config = config
         self._files = files or [{"filename": "README.md", "additions": 3, "deletions": 0}]
         self._reviews = reviews or []
@@ -58,6 +59,7 @@ class FakeGitHub:
         self.activity_calls = []
         self.all_commits = all_commits      # what compared_commits() lists
         self.merged = merged                # or successive answers
+        self.states = list(states or [])    # successive extra fields of pull()
         self.not_shared = not_shared        # commits that aren't in the merge base's history
 
     def branch_sha(self, branch):
@@ -89,7 +91,8 @@ class FakeGitHub:
                 "head": {"sha": head, "ref": "topic", "repo": {"full_name": "o/r"}},
                 "base": {"sha": "base", "ref": base},
                 "created_at": "2025-12-15T00:00:00Z", "auto_merge": self.auto_merge,
-                "labels": [{"name": l} for l in self.labels]}
+                "labels": [{"name": l} for l in self.labels],
+                **((self.states.pop(0) if len(self.states) > 1 else self.states[0]) if self.states else {})}
 
     def file_text(self, path, ref):
         self.config_refs.append((path, ref))
@@ -142,6 +145,8 @@ class FakeGitHub:
 
     def recent_merged_prs(self, author, since):
         self.searches.append((author, since))
+        if isinstance(self._recent, Exception):
+            raise self._recent
         return self._recent
 
     def workflow_runs(self, workflow_file, head_sha, event):
@@ -482,7 +487,7 @@ def test_wait_ends_on_a_comment_only_review(env):
 
 
 def test_config_is_read_from_the_tip_of_the_base_branch(env):
-    # The PR's recorded base commit predates the config (as on ols#4); the branch tip has it.
+    # The PR's recorded base commit predates the config; the branch tip has it.
     gh = FakeGitHub(configs={".github/pr-risk-instructions.yml": ENFORCE}, files=MEDIUM)
     assert run(env, gh, None) == 1                      # enforce, from main's current config
     assert all(ref == "tip-of-main" for _, ref in gh.config_refs)
@@ -728,3 +733,110 @@ def test_says_why_reviews_stopped_counting_after_a_change_of_target(env):
 def test_only_a_bot_can_be_the_ai_reviewer(env):
     person = {**COPILOT_HEAD, "user": {**COPILOT_HEAD["user"], "type": "User"}}
     assert run(env, FakeGitHub(config=ENFORCE, files=LOW, reviews=[person]), None) == 1
+
+
+# ---------------------------------------------------------------- 2.0.1
+
+def test_fails_when_the_authors_recent_prs_cannot_be_read(env):
+    gh, merge = FakeGitHub(config=ENFORCE, files=LOW, reviews=[COPILOT_HEAD]), FakeGitHub()
+    gh._recent = GitHubError(403, "no")
+    with pytest.raises(GitHubError):      # main() reports it and fails
+        run(env, gh, merge)
+    assert gh.comments == merge.auto_merge_calls == []
+
+
+def test_reads_the_files_of_a_limited_number_of_recent_prs(env):
+    recent = [{"number": n, "labels": [{"name": "risk:low"}]} for n in range(100, 130)]
+    gh, read = FakeGitHub(recent=recent), []
+    gh.files = lambda number: read.append(number) or []
+    run(env, gh, None)
+    assert read == list(range(100, 120))
+
+
+@pytest.mark.parametrize("states,config,passes", [
+    (["COMMENTED"], "", True),
+    (["CHANGES_REQUESTED"], "", False),
+    (["DISMISSED"], "", False),
+    (["CHANGES_REQUESTED", "COMMENTED"], "", False),     # a comment doesn't withdraw the request
+    (["CHANGES_REQUESTED", "APPROVED"], "", True),
+    (["CHANGES_REQUESTED", "APPROVED"], "ai_review: {require_approval: true}\n", True),
+])
+def test_an_ai_review_that_asks_for_changes_is_not_clean(env, states, config, passes):
+    reviews = [{**COPILOT_HEAD, "state": s, "submitted_at": f"2026-01-0{i}T00:00:00Z"} for i, s in enumerate(states, 1)]
+    gh, merge = FakeGitHub(config=ENFORCE + config, files=LOW, reviews=reviews), FakeGitHub()
+    assert run(env, gh, merge) == (0 if passes else 1)
+    assert bool(merge.auto_merge_calls) is passes
+
+
+def test_an_ai_change_request_on_an_earlier_commit_still_stands(env):
+    older = {**COPILOT_HEAD, "state": "CHANGES_REQUESTED", "commit_id": "older", "submitted_at": "2026-01-01T00:00:00Z"}
+    newer = {**COPILOT_HEAD, "state": "COMMENTED", "submitted_at": "2026-01-02T00:00:00Z"}
+    assert run(env, FakeGitHub(config=ENFORCE, files=LOW, reviews=[older, newer]), None) == 1
+
+
+@pytest.mark.parametrize("change,rc", [({"labels": [{"name": "needs-review"}]}, 1), ({"draft": True}, 0),
+                                       ({"auto_merge": {"enabled_by": {"login": "someone"}}}, 0)])
+def test_labels_and_state_are_read_again_at_the_end(env, change, rc):
+    cfg = ENFORCE + "overrides: {force_review_label: needs-review}\n"
+    gh, merge = FakeGitHub(config=cfg, files=LOW, reviews=[COPILOT_HEAD], states=[{}, change]), FakeGitHub()
+    assert run(env, gh, merge) == rc
+    assert merge.auto_merge_calls == []
+
+
+def submitted(env, at, action="submitted"):
+    event = json.loads(open(env["GITHUB_EVENT_PATH"]).read())
+    with open(env["GITHUB_EVENT_PATH"], "w") as fh:
+        json.dump({**event, "action": action, "review": {"submitted_at": at}}, fh)
+
+
+def test_rescore_waits_when_another_job_re_ran_it_first(review_env):
+    gh = FakeGitHub(runs=[[scoring_run(42)], [scoring_run(42, "in_progress")], [scoring_run(42)]],
+                    pulls=[("abc1234def", "main")])
+    calls, waits = [], []
+    def rerun(run_id):
+        calls.append(run_id)
+        if len(calls) == 1:
+            raise GitHubError(403, '{"message": "This workflow is already running"}')
+    gh.rerun = rerun
+    assert run(review_env, gh, None, sleep=waits.append) == 0
+    assert calls == [42, 42] and waits == [10, 10]
+
+
+@pytest.mark.parametrize("started,action,reruns", [
+    ("2026-01-01T00:00:01Z", "submitted", []),        # that run reads the review
+    ("2026-01-01T00:00:00Z", "submitted", [42]),
+    ("2025-12-31T00:00:00Z", "submitted", [42]),
+    ("2026-01-01T00:00:01Z", "dismissed", [42]),      # the time is when it was submitted, not dismissed
+])
+def test_rescore_leaves_a_run_that_started_after_the_review(review_env, started, action, reruns):
+    submitted(review_env, "2026-01-01T00:00:00Z", action)
+    gh = FakeGitHub(runs=[[{**scoring_run(42), "run_started_at": started}]], pulls=[("abc1234def", "main")])
+    assert run(review_env, gh, None) == 0
+    assert gh.reruns == reruns
+
+
+def test_a_review_in_the_same_second_as_a_change_of_target_does_not_count(env):
+    at = approval("bob")["submitted_at"]
+    assert run(env, approved(retargeted=at), None) == 1
+
+
+def test_a_review_from_before_a_change_of_target_during_the_wait_does_not_count(env):
+    cfg = ENFORCE + "ai_review: {wait_minutes: 0.5}\n"
+    gh = FakeGitHub(config=cfg, files=LOW, review_batches=[[], [COPILOT_HEAD]], retargeted="2026-01-02T00:00:00Z")
+    assert run(env, gh, None, sleep=lambda s: None) == 1
+
+
+def test_does_not_wait_for_a_merged_pr_to_catch_up(env):
+    waits = []
+    gh = FakeGitHub(merged=True, pulls=[("newer", "main")])
+    assert run(env, gh, None, sleep=waits.append) == 1
+    assert waits == []
+
+
+@pytest.mark.parametrize("status,advice", [(503, True), (403, False)])
+def test_says_when_running_it_again_could_help(env, monkeypatch, capsys, status, advice):
+    monkeypatch.setattr(main_module, "run", lambda *a: (_ for _ in ()).throw(GitHubError(status, "no")))
+    monkeypatch.setenv("GITHUB_TOKEN", "t")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    assert main_module.main() == 1
+    assert ("re-run this check" in capsys.readouterr().out) is advice

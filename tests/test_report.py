@@ -160,7 +160,7 @@ def comment_with_rules(cfg_text, files, reviews=(), threads=(), required=1):
     return render(r, cfg, "defaults"), r
 
 
-def test_none_tier_copilot_commented_without_approving():   # internal-n8n-reporting#110
+def test_none_tier_copilot_commented_without_approving():
     body, r = comment_with_rules(ENFORCE, [f("TASKS.md", 3)], [COPILOT_COMMENT])
     assert r.tier["name"] == "none" and r.auto_merge_eligible
     assert ("**Auto-merge is on**, but Copilot reviewed without approving, so GitHub needs 1 approval "

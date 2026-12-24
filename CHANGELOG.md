@@ -3,6 +3,19 @@
 Versions follow [semantic versioning](https://semver.org). Repos pin `@v2` and get every 2.x
 release. See [Releasing](README.md#releasing) for what counts as major, minor and patch.
 
+## 2.0.1
+
+- **Fix:** the author's recently auto-merged PRs are always counted towards size, and the run fails
+  if they can't be read. They were left out when GitHub refused the search, so a change split into
+  small PRs could auto-merge. GitHub always refused it for some authors, such as Copilot's coding
+  agent.
+- **Fix:** a request for changes from the AI reviewer, or a dismissed review, never counts as a
+  clean review. It did unless `ai_review.require_approval` was on.
+- **Fix:** labels and draft state are read again at the end of the run, so a `force_review_label`
+  added while it waits for Copilot counts.
+- **Fix:** reviews that arrive close together no longer make the re-score workflow fail with "This
+  workflow is already running". It also stops early when a newer run will read the review.
+
 ## 2.0.0
 
 **To upgrade:** limit the scoring workflow to the default branch with `branches:`, add `edited` to
@@ -45,7 +58,7 @@ to, as below.
 
 - **Fix:** the config is read from the tip of the PR's base branch, not the PR's recorded base
   commit. That commit stays where the base branch was when the PR was opened or last pushed, so
-  an older PR was judged by an older config, or none (defaults, advisory). On ols#4 a PR opened
+  an older PR was judged by an older config, or none (defaults, advisory). A PR opened
   before the config existed passed in advisory mode with decision records scoring 0. This
   failed open, so it is a fix for anyone enforcing.
 
@@ -55,8 +68,7 @@ to, as below.
   and, when they require more approvals than the tier does, adds a checklist row for them.
   Copilot's Approve counts towards that rule. The verdict no longer says only "Auto-merge is
   on" while GitHub is still waiting for an approval: e.g. "Auto-merge is on, but Copilot
-  reviewed without approving, so GitHub needs 1 approval from a person"
-  (internal-n8n-reporting#110). This is reported only; it doesn't change whether the check
+  reviewed without approving, so GitHub needs 1 approval from a person" This is reported only; it doesn't change whether the check
   passes.
 - **`ai_review.require_approval`** (default `false`): for tiers that need an AI review, the AI
   reviewer must approve the latest commit. A comment-only review then means a person must
@@ -87,7 +99,7 @@ to, as below.
 
 - `ai_review.wait_minutes` now waits when a clean AI review would put the PR in a tier that
   needs one, not only when it is already in that tier. A small PR usually scores just above the
-  low tier until the AI review's credit counts, so 1.1.0 rarely waited (internal-n8n-reporting#105).
+  low tier until the AI review's credit counts, so 1.1.0 rarely waited.
 
 ## 1.1.0
 
