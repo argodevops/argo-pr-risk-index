@@ -69,7 +69,8 @@ push ──► Copilot reviews the latest commit ──► open comments? ──
   `ai_review.require_approval: true` to treat that as "a person must approve" for the low tier.
   Either way, the comment shows the branch's own required approvals (from its rulesets) as a
   checklist row, and says when GitHub is still waiting for one before auto-merge can happen.
-- **Reviews by people** re-run the check through the re-score workflow.
+- **Reviews by people** re-run the check through the re-score workflow. For a PR from a fork, GitHub
+  gives that workflow a read-only token, so it fails: re-run the check by hand after each review.
 - **Resolved comments:** resolving Copilot's comments without pushing shows up when the check
   is re-run.
 - **Later pushes:** if this action enabled auto-merge, it switches it off until the new commit

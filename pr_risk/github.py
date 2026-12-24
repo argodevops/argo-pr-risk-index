@@ -13,6 +13,7 @@ import urllib.request
 
 
 MAX_COMMIT_PAGES = 50
+MAX_PR_PAGES = 50
 RETRY_AFTER_SECONDS = (1, 3)   # a read that fails on GitHub's side or the network is tried again
 
 
@@ -165,12 +166,24 @@ class GitHub:
     def viewer_login(self) -> str:
         return self.graphql("query { viewer { login } }", {})["viewer"]["login"]
 
-    def recent_merged_prs(self, author: str, since: str, limit: int = 20) -> list[dict]:
-        """The author's PRs merged since an ISO time (search results: number, labels)."""
-        who = f"app/{author.removesuffix('[bot]')}" if author.endswith("[bot]") else author
-        q = urllib.parse.quote(f"repo:{self.repo} is:pr is:merged author:{who} merged:>={since}")
-        data = self.rest("GET", f"search/issues?q={q}&sort=updated&order=desc&per_page={limit}")
-        return data.get("items") or []
+    def recent_merged_prs(self, author: str, since: str) -> list[dict]:
+        """The author's PRs merged since an ISO time, most recently updated first.
+
+        Lists PRs rather than searching: GitHub's search refuses some authors, such as Copilot's
+        coding agent, can return part of the results, and is limited to a few requests a minute.
+        """
+        found, page = {}, 1
+        while True:
+            batch = self.rest("GET", f"repos/{self.repo}/pulls?state=closed&sort=updated&direction=desc"
+                                     f"&per_page=100&page={page}") or []
+            for p in batch:   # by number, as a PR updated meanwhile can move between pages
+                if (p.get("user") or {}).get("login") == author and (p.get("merged_at") or "") >= since:
+                    found[p["number"]] = p
+            if len(batch) < 100 or batch[-1]["updated_at"] < since:   # merging a PR updates it
+                return list(found.values())
+            if page >= MAX_PR_PAGES:
+                raise GitHubError(0, "too many recently updated PRs to list")
+            page += 1
 
     def workflow_runs(self, workflow_file: str, head_sha: str, event: str) -> list[dict]:
         """Runs of a workflow for a commit and event, newest first."""

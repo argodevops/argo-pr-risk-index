@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from .config import ConfigError, load_config
 from .github import GitHub, GitHubError
 from .report import MARKER, render, tier_style, to_json
-from .scoring import (Recent, ai_reviews_of_head, evaluate, human_reviewers, human_reviews,
+from .scoring import (Recent, Result, ai_reviews_of_head, evaluate, human_reviewers, human_reviews,
                       mark_reviews_before)
 
 RESCORE_POLL_SECONDS = 10
@@ -31,6 +31,7 @@ RESCORE_POLLS = 30
 AI_WAIT_POLL_SECONDS = 15
 STALE_POLL_SECONDS = 5
 STALE_POLLS = 6
+MAX_RECENT_PRS = 20       # each takes a request to read its files
 MAX_COMPARE_FILES = 300   # the most files GitHub lists when comparing two commits
 # Without a config-path input, the first of these that exists on the base branch is the config.
 DEFAULT_CONFIG_PATHS = (".github/pr-risk-instructions.yml", ".github/pr-risk.yml")
@@ -50,7 +51,9 @@ def run(env: dict, client: GitHub, merge_client: GitHub | None,
         return 0
     number = pr_event["number"]
     if env.get("PR_RISK_RESCORE") == "true":
-        return rescore(env, client, pr_event, sleep)
+        # A dismissed review still has the time it was submitted, which says nothing about the dismissal.
+        submitted_at = (event.get("review") or {}).get("submitted_at") if event.get("action") == "submitted" else ""
+        return rescore(env, client, pr_event, submitted_at or "", sleep)
     # The result is stored on the commit, which can be in PRs to several branches. Only the default
     # branch's rules may decide it, or a PR to a branch with looser rules could pass the same commit.
     target = pr_event["base"]["ref"]
@@ -123,9 +126,12 @@ def run(env: dict, client: GitHub, merge_client: GitHub | None,
 
     # Every default config name is protected: adding pr-risk-instructions.yml would replace pr-risk.yml.
     protected = [p for p in (*candidates, workflow_path) if p]
-    result = evaluate(cfg, pr, files, reviews, threads, protected, permissions, recent, github_required,
-                      unlisted, uncounted)
 
+    def score() -> Result:   # from the latest of each
+        return evaluate(cfg, pr, files, reviews, threads, protected, permissions, recent, github_required,
+                        unlisted, uncounted)
+
+    result = score()
     wait = cfg["ai_review"].get("wait_minutes") or 0
     if (wait and threads is not None and not result.ai_reviewed and not result.approvers
             and not pr.get("draft") and not unlisted
@@ -135,12 +141,12 @@ def run(env: dict, client: GitHub, merge_client: GitHub | None,
         reviews, threads = wait_for_ai_review(client, cfg, pr, number, wait, sleep)
         look_up_permissions(client, cfg, pr, reviews, permissions)
         uncounted = approvals_from_pushers(client, cfg, pr, commits, reviews, permissions, sleep)
-        result = evaluate(cfg, pr, files, reviews, threads, protected, permissions, recent, github_required,
-                          unlisted, uncounted)
 
     # Don't comment, label or merge on the strength of a commit or target that is no longer the PR's.
-    if up_to_date_pull(client, pr_event, sleep) is None:
+    pr = up_to_date_pull(client, pr_event, sleep)
+    if pr is None:
         return 1
+    result = score()   # its labels or draft state may have changed since the start
     body = render(result, cfg, source)
     summary = to_json(result)
     log(json.dumps(summary, indent=2))
@@ -341,24 +347,26 @@ def recent_auto_merged(client: GitHub, cfg: dict, pr: dict, now: datetime) -> Re
         return None
     labels = {t["label"] for t in cfg["tiers"] if t.get("auto_merge")}
     since = (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        picked = [i for i in client.recent_merged_prs(author, since)
-                  if i.get("number") != pr.get("number")
-                  and labels & {l.get("name") for l in i.get("labels") or []}]
-        files = [f for i in picked for f in client.files(i["number"])]
-    except GitHubError as exc:
-        log(f"::warning::Could not read the author's recently merged PRs, so they aren't counted: {exc}")
-        return None
+    # If these can't be read, the run fails: leaving them out would lower the score.
+    picked = [i for i in client.recent_merged_prs(author, since)
+              if i.get("number") != pr.get("number")
+              and labels & {l.get("name") for l in i.get("labels") or []}][:MAX_RECENT_PRS]
+    files = [f for i in picked for f in client.files(i["number"])]
     return Recent(prs=len(picked), files=files)
 
 
-def rescore(env: dict, client: GitHub, pr_event: dict, sleep) -> int:
-    """Re-run the latest pull_request_target run of the scoring workflow for this PR's head commit."""
+def rescore(env: dict, client: GitHub, pr_event: dict, submitted_at: str, sleep) -> int:
+    """Re-run the latest pull_request_target run of the scoring workflow for this PR's head commit.
+
+    submitted_at: when the review was submitted, or "" if this is for something else, like a dismissal.
+    """
     workflow = os.path.basename(env.get("PR_RISK_WORKFLOW_PATH") or ".github/workflows/pr-risk.yml")
     head = pr_event["head"]["sha"]
     repo = (pr_event["head"].get("repo") or {}).get("full_name")
     try:
-        for _ in range(RESCORE_POLLS):
+        for poll in range(RESCORE_POLLS):
+            if poll:
+                sleep(RESCORE_POLL_SECONDS)
             # Another PR can have the same commit, so only look at runs for this PR's branch.
             runs = [r for r in client.workflow_runs(workflow, head, "pull_request_target")
                     if r.get("head_branch") == pr_event["head"]["ref"]
@@ -368,6 +376,9 @@ def rescore(env: dict, client: GitHub, pr_event: dict, sleep) -> int:
                     "Is that workflow triggered by pull_request_target?")
                 return 0
             latest = runs[0]
+            if submitted_at and (latest.get("run_started_at") or "") > submitted_at:
+                log(f"{workflow} run {latest['id']} started after this review, so it reads it.")
+                return 0
             if latest.get("status") == "completed":
                 pr = client.pull(pr_event["number"])
                 if pr.get("merged"):
@@ -377,10 +388,14 @@ def rescore(env: dict, client: GitHub, pr_event: dict, sleep) -> int:
                     # That run is for an old commit. It would cancel the new commit's run, then fail.
                     log(f"::notice::The PR has moved on from {head[:7]}, so its newest run will read this review.")
                     return 0
-                client.rerun(latest["id"])
+                try:
+                    client.rerun(latest["id"])
+                except GitHubError as exc:
+                    if "already running" not in str(exc).lower():
+                        raise
+                    continue   # another review's job re-ran it first
                 log(f"Re-running {workflow} run {latest['id']} to re-score the PR.")
                 return 0
-            sleep(RESCORE_POLL_SECONDS)
     except GitHubError as exc:
         log(f"::error::Could not re-run {workflow} (does this workflow have actions: write?): {exc}")
         return 1
